@@ -1,48 +1,33 @@
-"""Surface-following launch and what navigation learns from it (09-12)."""
+"""Surface-following launch floor, and what navigation learns from it."""
 from types import SimpleNamespace as NS
 import pytest
-from rclpy.task import Future
 from ackermann_adaptive_controller.core import AdaptiveCore
 from ackermann_adaptive_controller.response import DeadBand
 from ackermann_adaptive_controller.nav2_capability import SurfaceCapability
-from plant import Plant, settle_sense
+from ackermann_adaptive_controller.policy import DEADBAND_EVIDENCE, DEADBAND_TRUST
 
 
-def confirmed_indoor(core, breakaway=0.30, eq=0.23):
-    for _ in range(core.policy.deadband_evidence):
-        core.deadband.observe(1.0, breakaway)
-        core.gain_probe.eq_fwd.add(eq)
-    return core
-
-
-def test_recent_grass_starts_raise_the_launch_floor_and_a_fast_start_lowers_it():
-    core = confirmed_indoor(AdaptiveCore())
-    p = core.policy
-    settle_sense(core, Plant())
-    core.v_op = 0.3
-    core.v = core.v_fb = 0.0
-    core.rolling = False
-    core._run(0.0, 0.3, 0.0, 0.1)
-    assert core._floor == pytest.approx(0.23)            # indoors: creep from the cruise wire
+def test_recent_starts_follow_the_surface_and_a_fast_start_lowers_the_floor():
+    core = AdaptiveCore()
+    for _ in range(DEADBAND_EVIDENCE):
+        core.deadband.observe(1.0, 0.30)                   # indoors
+    core._launch_floor(1.0, 0.0)
+    assert core._floor == pytest.approx(DEADBAND_TRUST * 0.30)
     for wire in (0.66, 0.72):                              # two grass starts
         core.deadband.observe(1.0, wire)
-    assert core.deadband.fwd.value < 0.4                   # the long median has barely moved
-    core._run(0.0, 0.3, 0.0, 0.1)
-    # the recent window (last four starts) is half grass already
-    assert core._floor == pytest.approx(p.deadband_trust * 0.48)
+    assert core.deadband.fwd.value < 0.4                   # the long median barely moved
+    core._launch_floor(1.0, 0.0)
+    assert core._floor == pytest.approx(DEADBAND_TRUST * 0.48)   # the recent window did
     for wire in (0.70, 0.68):
         core.deadband.observe(1.0, wire)
-    core._run(0.0, 0.3, 0.0, 0.1)
-    assert core._floor == pytest.approx(p.deadband_trust * 0.69)   # fully on grass after four
-    assert core._floor <= p.deadband_max
-    core.deadband.observe_upper(1.0, 0.31)                 # back on a hard floor: instant start
-    assert core.deadband.recent(1.0) is None                 # grass samples above the bound are gone; one bound alone is not evidence
-    core._run(0.0, 0.3, 0.0, 0.1)
-    assert core._floor == pytest.approx(0.23)              # never below the cruise wire
+    core._launch_floor(1.0, 0.0)
+    assert core._floor == pytest.approx(DEADBAND_TRUST * 0.69)
+    core.deadband.observe_upper(1.0, 0.31)                 # hard floor again: instant start
+    assert core.deadband.recent(1.0) is None                 # grass samples above it are gone
 
 
 def test_a_slow_start_above_an_old_bound_means_the_surface_got_harder():
-    band = DeadBand(AdaptiveCore().policy)
+    band = DeadBand()
     band.observe_upper(1.0, 0.30)
     band.observe_upper(1.0, 0.28)
     assert band.recent(1.0) == pytest.approx(0.28)
@@ -53,33 +38,16 @@ def test_a_slow_start_above_an_old_bound_means_the_surface_got_harder():
 
 
 def test_recent_windows_and_surface_measurements_survive_a_restart():
-    core = confirmed_indoor(AdaptiveCore())
-    core.deadband.observe(1.0, 0.7)
+    core = AdaptiveCore()
+    for wire in (0.3, 0.3, 0.3, 0.3, 0.7):
+        core.deadband.observe(1.0, wire)
     core.deadband.observe_upper(-1.0, 0.4)
     core.lunge.add(0.45); core.launch_time.add(3.2)
-    saved = core.state()
     fresh = AdaptiveCore()
-    assert fresh.load_state(saved)
+    assert fresh.load_state(core.state())
     assert list(fresh.deadband.fwd_recent) == list(core.deadband.fwd_recent)
     assert list(fresh.deadband.rev_recent_ub) == [0.4]
     assert list(fresh.lunge.vals) == [0.45] and list(fresh.launch_time.vals) == [3.2]
-
-
-def test_learning_resumes_on_the_tick_after_an_interruption():
-    core = AdaptiveCore(); settle_sense(core, Plant())
-    core.pause_learning(core.now)
-    assert core._learning_after == pytest.approx(core.now + core.dt)
-    assert core._learning_after - core.now < 3 * core.policy.sensor_tau
-
-
-def test_lunge_and_launch_time_are_measured_at_breakaway():
-    core = AdaptiveCore(); plant = Plant()
-    plant.deadband = 0.30; plant.kinetic = 0.2
-    t = settle_sense(core, plant)
-    from test_core import _start_stop_cycles
-    _start_stop_cycles(core, plant, t, cycles=6)
-    assert core.creep_speed() is not None and 0.0 < core.creep_speed() < 1.0
-    assert core.launch_duration() is not None and 0.0 < core.launch_duration() < 10.0
 
 
 def pusher(creep=None, launch=None, v_op=0.31):

@@ -17,12 +17,12 @@ def test_bootstrap_uses_controller_prior_when_no_recording_exists(tmp_path):
 
 
 def test_bootstrap_uses_saved_model_not_a_nav2_constant(tmp_path):
-    p=Policy(validate_lat=True)
+    p=Policy()
     c=AdaptiveCore(p)
     state=c.state();state['lateral']=[2.6,2.2,2.,1.8,0.,0.];state['n_lat']=100
     path=tmp_path/'model.yaml';path.write_text(yaml.safe_dump(state))
     expected=AdaptiveCore(p);assert expected.load_state(state)
-    limits=turning_limits({'state_file':str(path),'validate_lat':True})
+    limits=turning_limits({'state_file':str(path),'validate_lat':True})  # unknown keys ignored
     assert limits['source']=='saved_controller_model'
     assert limits['controller_radius']==pytest.approx(expected.envelope.min_turning_radius(expected.model))
     assert limits['planner_radius']==pytest.approx(limits['controller_radius']*p.radius_push_margin)

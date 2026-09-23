@@ -2,26 +2,26 @@
 # Use of this source code is governed by an MIT-style license that can be found
 # in the LICENSE file or at https://opensource.org/licenses/MIT.
 
-"""ROS transport for odometry-feedback steering and throttle control.
+"""ROS transport for the adaptive Ackermann controller (all I/O lives here).
 
-The controller reports turning capability to Nav2. Navigation policy stays in
-Nav2 configuration. Learning/control run on new odometry; outputs refresh at 50 Hz.
+Learning and control run on each new odometry sample; the outputs are
+republished at 50 Hz so the Pico's watchdog never expires mid-drive.
 """
 
 import math
 import os
+from dataclasses import fields
 import tempfile
 import time
 from .nav2_capability import TurningCapability, SurfaceCapability
 from .input_health import OdomHealth
-from .delivery import DeliveryHistory
+from .delivery import Delivery
 from .motion import forward_axis
 from ackermann_interfaces.msg import ActuatorState
 
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from rclpy.parameter import Parameter
 from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
                        ReliabilityPolicy)
 
@@ -39,46 +39,10 @@ from .core import RUN, AdaptiveCore, Policy, finite
 
 PUBLISH_HZ = 50.0
 
-# Policy fields exposed as ROS parameters. Defaults come from core.Policy so
-# the two cannot drift apart: this node once declared v_eff_floor=0.4 against
-# a core default of 0.12 -- the value the comments blame for weaving.
-POLICY_PARAMS = (
-    't_sense', 't_forget',
-    'tau_s', 'tau_d', 'kp_delay_product', 'ti_delay_ratio',
-    'kw_delay_product', 'sensor_tau', 'prior_a0', 'prior_b0',
-    'v_eff_floor_frac', 'stall_cmd_frac', 'iv_max', 'iw_max_frac',
-    'v_fb_tau', 'span_floor', 'use_learned_lon',
-    'lat_delay', 'lon_delay', 'gate_floor_frac', 'gate_cap_frac',
-    'launch_floor', 'launch_cap_margin', 'launch_cap_rate', 'launch_effort_limit',
-    'max_steer_rate', 'max_drive_rate', 'blocked_after', 'blocked_release',
-    'env_qs_threshold', 'env_evidence', 'env_derate',
-    'radius_floor_ratio', 'radius_ceiling_ratio',
-    'deadband_evidence', 'deadband_trust', 'deadband_max',
-    'deadband_slow_start', 'b0_min_frac', 'den_min_frac', 'p0', 'p_max',
-    'ready_lat_samples', 'ready_lat_qs_span', 'sign_evidence',
-    'sign_agreement', 'ready_lon_samples',
-    'ready_lon_qd_span', 'ready_lon_v_span_frac', 'stall_time',
-    'blocked_retries', 'blocked_hold', 'odom_timeout_steps',
-    'delay_spread', 'delay_min', 'delay_max', 'delay_ew_tau',
-    'delay_switch_margin', 'validate_lon', 'validate_lat',
-    'odom_glitch_margin', 'odom_glitch_trip', 'odom_recover_time',
-    'odom_glitch_hold',
-    'learn_overspeed_ratio', 'approach_speed_frac',
-    'radius_push_margin',
-)
+# Policy fields exposed as ROS parameters (defaults from Policy, so the two
+# cannot drift apart).
+POLICY_PARAMS = tuple(f.name for f in fields(Policy))
 _DEFAULTS = Policy()
-
-
-def _fmt_span(lo, hi):
-    return 'none' if lo is None or hi is None else f'{lo:+.2f}..{hi:+.2f}'
-
-
-def _spans(qd_lo, qd_hi, v_lo, v_hi):
-    """Each span may be absent on its own: a state file can carry the wire
-    span with the speed span cleared (the 08-29 restore did), and a None
-    reaching a float format killed the node from the diagnostics timer one
-    second after launch (08-30 10:53, 11:00)."""
-    return f'qd {_fmt_span(qd_lo, qd_hi)}  v {_fmt_span(v_lo, v_hi)}'
 
 
 def yaw_from_quat(q):
@@ -108,7 +72,7 @@ class AckermannAdaptiveController(Node):
             ('estop_joy_topic', '/joy'),
             ('estop_button', 1),
             ('start_active', False),
-            # Policy (see core.Policy for what each one means).
+            # Policy (see policy.Policy for what each one means).
             *[(name, getattr(_DEFAULTS, name)) for name in POLICY_PARAMS],
             ('publish_turning_radius', True),
             ('planner_server', '/planner_server'),
@@ -151,7 +115,7 @@ class AckermannAdaptiveController(Node):
             raise ValueError('motion limits must be positive and finite')
         self._warned_implausible = False
         self._warned_fault = False
-        self.delivery = DeliveryHistory()
+        self.delivery = Delivery()
         self._load_state()
 
         self.active = bool(g['start_active'])
@@ -238,7 +202,6 @@ class AckermannAdaptiveController(Node):
         self.cmd_v, self.cmd_w = v, w
         self.last_cmd_t = time.monotonic()
 
-
     def on_joy(self, msg):
         if self.estop_button < len(msg.buttons) and \
                 msg.buttons[self.estop_button]:
@@ -252,7 +215,7 @@ class AckermannAdaptiveController(Node):
         sample = self.delivery.accept(msg, self._now())
         if sample is not None:
             self.core.external_history = True
-            # Transferred at acquisition time in on_odom; never record future inputs.
+            self.core.record_command(*sample)
         if not self.delivery.fresh(self._now()):
             self.out_steer = self.out_drive = 0.0
 
@@ -272,16 +235,11 @@ class AckermannAdaptiveController(Node):
         if not self._cmd_fresh():
             cmd_v = cmd_w = 0.0
 
-        applied = self.delivery.at(t)
-        if not self.delivery.fresh(now) or applied is None:
+        # No acknowledged delivery: stop actuating and stop learning.
+        if not self.delivery.fresh(now) or self.core.command_at(t) is None:
             self.core.pause_learning(now)
             self.out_steer = self.out_drive = 0.0
             return
-        self.core.external_history = True
-        previous = self.core._cmd_hist[-1][0] if self.core._cmd_hist else float('-inf')
-        for sample in self.delivery.samples:
-            if previous < sample[0] <= t:
-                self.core.record_command(*sample)
         v_meas = psidot_meas = None
         if self.use_odom_twist:
             tw = msg.twist.twist
@@ -289,24 +247,22 @@ class AckermannAdaptiveController(Node):
         q = pose.orientation
         out = self.core.step(
             t, pose.position.x, pose.position.y, psi, cmd_v, cmd_w,
-            applied=applied, v_meas=v_meas, psidot_meas=psidot_meas, passive=not self.active,
+            v_meas=v_meas, psidot_meas=psidot_meas, passive=not self.active,
             z=pose.position.z, fwd=forward_axis(q.x, q.y, q.z, q.w))
         self.out_steer, self.out_drive = out.steer, out.drive
         stalled_now = bool(out.stalled or self.core.blocked)
         if stalled_now != self._stalled_flag:
             self._stalled_flag = stalled_now
             self.pub_stalled.publish(Bool(data=stalled_now))
-
-
         self._publish_debug(t, cmd_v, cmd_w, out)
-
-        if out.steering_fault and not self._warned_fault:
+        fault = self.core.steering_fault
+        if fault and not self._warned_fault:
             self.get_logger().error(
                 'identified steering gain has collapsed - steering appears '
                 'dead (unpowered servo? lost linkage?). Falling back to the '
                 'prior gain so the robot keeps steering and can recover.')
             self._warned_fault = True
-        elif not out.steering_fault and self._warned_fault:
+        elif not fault and self._warned_fault:
             self.get_logger().info('steering gain recovered')
             self._warned_fault = False
 
@@ -332,10 +288,9 @@ class AckermannAdaptiveController(Node):
     def _odom_fresh(self):
         if self.last_odom_t is None:
             return False
-        timeout = max(self.core.policy.odom_timeout_steps * self.core.dt, 0.3)
+        timeout = max(3.0 * self.core.dt, 0.3)
         return (time.monotonic() - self.last_odom_t < timeout
                 and self.health.fresh(self._now()))
-
 
     def on_publish_tick(self):
         """Republish at 50 Hz so the Pico watchdog never expires mid-drive."""
@@ -376,7 +331,7 @@ class AckermannAdaptiveController(Node):
     def srv_reset(self, _req, resp):
         self.core.reset()
         self.health = OdomHealth(self.health.max_age, self.health.odom_frame, self.health.base_frame)
-        self.delivery = DeliveryHistory()
+        self.delivery = Delivery()
         self.last_cmd_t = self.last_odom_t = None
         self.cmd_v = self.cmd_w = self.out_steer = self.out_drive = 0.0
         self.estopped = False
@@ -476,8 +431,8 @@ class AckermannAdaptiveController(Node):
             'steering_model': (f'fwd L{m.a0l:.2f} R{m.a0r:.2f} rev L{m.a0l_rev:.2f} '
                                f'R{m.a0r_rev:.2f} a1={m.a1:+.3f} a2={m.a2:+.2f} n={m.n_lat}'),
             'throttle_model': f'b0={m.b0:.2f} b1={m.b1:+.3f} b2={m.b2:+.2f} b3={m.b3:+.3f} n={m.n_lon}',
-            'ready': f'lat={c.ready_lat} lon={c.ready_lon and c.lon_plausible()}',
-            'delays': f'lat={c.lat_bank.delay:.2f}s lon={c.lon_bank.delay:.2f}s',
+            'ready': f'lat={c.ready_lat} lon={c.lon_trusted}',
+            'delays': f'lat={c.lat_delay:.2f}s lon={c.lon_delay:.2f}s',
             'min_turning_radius': f'{c.envelope.min_turning_radius(m):.3f}',
             'envelope': 'confirmed' if c.envelope.confirmed else 'derated model',
             'breakaway': f'fwd={c.deadband.value(1.0):.3f} rev={c.deadband.value(-1.0):.3f}',

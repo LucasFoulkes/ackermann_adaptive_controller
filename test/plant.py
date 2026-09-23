@@ -94,6 +94,40 @@ class Plant:
                 self.psi + self.rng.gauss(0.0, n))
 
 
+class RobotPlant(Plant):
+    """This robot's throttle (full-wire gain 4.5 m/s^2, Coulomb 0.9 m/s^2,
+    so ~0.2 wire cruises) with static friction: at rest it stays put until
+    the push (throttle plus gravity) beats ``static``."""
+    static = 1.3
+
+    def __init__(self, **kw):
+        kw.setdefault('b', (4.5, 0.0, -0.35))
+        super().__init__(**kw)
+        self.kinetic = 0.9
+
+    def step(self, us, ud, dt):
+        was_still = abs(self.v) < 1e-3
+        super().step(us, ud, dt)
+        if was_still:
+            qd_eff = math.copysign(max(abs(self.qd) - self.deadband, 0.0), self.qd)
+            if abs(self.b0 * qd_eff - self.G * math.sin(self.theta)) <= self.static:
+                self.v = 0.0
+
+
+def ramp(x0, length, deg, blend=0.5):
+    """dh/dx of a road that climbs ``deg`` from x0 for ``length`` metres,
+    easing in and out over ``blend`` metres (a car's own pitch changes over
+    its wheelbase, never in a step)."""
+    g = math.tan(math.radians(deg))
+
+    def slope(x):
+        if x < x0 or x > x0 + length:
+            return 0.0
+        edge = min(x - x0, x0 + length - x)
+        return g if edge >= blend else g * 0.5 * (1.0 - math.cos(math.pi * edge / blend))
+    return slope
+
+
 def settle_sense(core, plant, dt=0.1, seconds=3.0):
     """Run the stationary SENSE phase to completion. Returns the end time."""
     t = 0.0

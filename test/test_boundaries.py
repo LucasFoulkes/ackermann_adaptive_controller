@@ -4,7 +4,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from ackermann_adaptive_controller.input_health import OdomHealth
-from ackermann_adaptive_controller.delivery import DeliveryHistory
+from ackermann_adaptive_controller.delivery import Delivery
 from ackermann_adaptive_controller.core import AdaptiveCore
 
 
@@ -75,24 +75,18 @@ def test_failed_radius_set_retries_same_value_then_confirms():
     assert cap.confirmed[target]==.9
 
 
-def test_delivery_history_uses_successful_send_time_and_disconnect():
-    hist=DeliveryHistory()
+def test_delivery_is_validated_and_a_disconnect_is_zero_on_the_wire():
+    d=Delivery()
     def msg(t,connected=True):
         return NS(header=odom(t).header,connected=connected,command_conflict=False,steering_active=True,throttle_active=True,steering=.2,throttle=.3)
-    assert hist.accept(msg(10.),10.1)==(10.,.2,.3)
-    assert hist.at(9.9) is None
-    assert hist.at(10.1)==(.2,.3)
-    assert hist.accept(msg(10.1,False),10.2)==(10.1,0.,0.)
-    assert not hist.fresh(10.2)
-    assert hist.at(10.1)==(0.,0.)
-
-
-def test_external_history_is_not_overwritten_by_generated_output():
+    assert d.accept(msg(10.),10.1)==(10.,.2,.3) and d.fresh(10.1)
+    assert d.accept(msg(10.),10.2) is None               # not newer
+    assert d.accept(msg(9.),10.2) is None                # stale
+    assert d.accept(msg(10.1,False),10.2)==(10.1,0.,0.)
+    assert not d.fresh(10.2)
     core=AdaptiveCore();core.external_history=True
-    core.record_command(1.,.2,.3)
-    core.now=1.1
-    core._publish(.8,.9,False,False,.1)
-    assert list(core._cmd_hist)==[(1.,.2,.3)]
+    core.record_command(10.,.2,.3);core.record_command(10.1,0.,0.)
+    assert core.command_at(9.9) is None and core.command_at(10.05)==(.2,.3)
 
 
 def test_clock_reset_is_latched_until_explicit_reset():

@@ -1,56 +1,26 @@
-"""Hills: gravity is fed forward and removed from what is learned."""
+"""Hills: gravity is fed forward and kept out of everything learned."""
 import math
 
 import pytest
 
-from ackermann_adaptive_controller.core import AdaptiveCore, Policy
 from ackermann_adaptive_controller.motion import forward_axis
-from plant import Plant, drive, settle_sense
+from plant import drive, ramp
+from test_control import mean, trained
 
 
-class HillPlant(Plant):
-    """Robot-like throttle (b0 4.5, Coulomb 0.9) with static friction that
-    holds the car at rest until the push beats it."""
-    static = 1.3
-
-    def __init__(self, **kw):
-        super().__init__(b=(4.5, 0.0, -0.35), **kw)
-        self.kinetic = 0.9
-
-    def step(self, us, ud, dt):
-        was_still = abs(self.v) < 1e-3
-        super().step(us, ud, dt)
-        if was_still:
-            push = self.b0 * self.qd - self.G * math.sin(self.theta)
-            if abs(push) <= self.static:
-                self.v = 0.0
-
-
-def ramp(x0, length, deg):
-    g = math.tan(math.radians(deg))
-    return lambda x: g if x0 <= x <= x0 + length else 0.0
-
-
-def trained():
-    """A controller that learned on flat ground from ordinary stop-go driving."""
-    core = AdaptiveCore(Policy())
-    plant = HillPlant()
-    t = settle_sense(core, plant)
-    for v in (0.3, 0, 0.5, 0, -0.3, 0, 0.35, 0, 0.6, 0, -0.4, 0, 0.3, 0, 0.45, 0):
-        _, t = drive(core, plant, lambda s, u=v: (u, 0.0), 8.0 if v else 3.0, t0=t)
-    assert core.ready_lon
-    return core, plant, t
-
-
-def over_ramp(core, plant, t, cmd, deg, seconds=20.0):
-    start = plant.x + 1.0
-    plant.ramp = ramp(start, 4.0, deg)
-    on_slope = []
+def on_ramp(core, plant, t, cmd, start, length=6.0, seconds=30.0):
+    """Drive ``cmd`` over the ramp [start, start + length]. Returns the speeds
+    on its full grade, those over its last 2 m, and the time."""
+    plant.ramp = ramp(start, length, 8.0 if not hasattr(plant, 'deg') else plant.deg)
+    on_grade, settled = [], []
     for _ in range(int(seconds / 0.1)):
-        out, t = drive(core, plant, lambda s: (cmd, 0.0), 0.1, t0=t)
-        if start + 0.5 < plant.x < start + 3.8:
-            on_slope.append(plant.v)
-    return on_slope, plant.x - start, t
+        _, t = drive(core, plant, lambda s: (cmd, 0.0), 0.1, t0=t)
+        if start + 0.5 < plant.x < start + length - 0.5:
+            on_grade.append(plant.v)
+            travelled = plant.x - start if cmd > 0 else start + length - plant.x
+            if travelled > length - 2.5:
+                settled.append(plant.v)
+    return on_grade, settled, t
 
 
 def rms(xs, target):
@@ -58,47 +28,60 @@ def rms(xs, target):
 
 
 def test_forward_axis_points_up_when_the_nose_is_up():
-    # REP-103: positive pitch about +y is nose DOWN; -10 deg is a climb
+    # REP-103: positive pitch about +y is nose DOWN, so -10 deg is a climb,
+    # and gravity along the track is -g * fwd_z = g * sin(pitch)
     p = math.radians(-10.0)
     fwd = forward_axis(0.0, math.sin(p / 2), 0.0, math.cos(p / 2))
     assert fwd[2] == pytest.approx(math.sin(math.radians(10.0)))
     assert fwd[0] == pytest.approx(math.cos(math.radians(10.0)))
 
 
-def test_climbs_a_ramp_holding_speed_without_learning_the_hill():
-    core, plant, t = trained()
-    b = core.model
-    on_slope, travelled, _ = over_ramp(core, plant, t, 0.35, 8.0)
-    assert travelled > 4.0                          # made it over the top
-    assert rms(on_slope, 0.35) < 0.35
-    assert core.n_implausible == 0
-    after = core.model
-    assert abs(after.b1 - b.b1) < 0.1               # the hill is not a bias
-    assert 0.8 * b.b0 < after.b0 < 1.2 * plant.b0
+def closer(after, before, truth, slack):
+    return abs(after - truth) <= abs(before - truth) + slack
 
 
-def test_descends_a_ramp_without_running_away():
+@pytest.mark.parametrize('deg', [8.0, -8.0])
+def test_holds_speed_over_a_ramp_without_learning_the_hill(deg):
+    """Without gravity compensation the 8 deg climb stalls at its foot and
+    the descent runs away past 1.2 m/s."""
     core, plant, t = trained()
-    b = core.model
-    on_slope, travelled, _ = over_ramp(core, plant, t, 0.35, -8.0)
-    assert travelled > 4.0
-    assert max(on_slope) < 0.6
-    assert rms(on_slope, 0.35) < 0.25
+    before, band = list(core.lon.theta), core.deadband.raw(1.0)
+    plant.deg = deg
+    on_grade, settled, t = on_ramp(core, plant, t, 0.35, plant.x + 1.0)
+    assert len(settled) > 10                                # made it over
+    assert 0.1 < min(on_grade) and max(on_grade) < 0.8
+    assert mean(settled) == pytest.approx(0.35, abs=0.05)
+    assert core.n_glitch_holds == 0 and core.n_implausible == 0
+    b0, b1, _, b3 = core.lon.theta                          # the hill is not a bias,
+    assert abs(b1) < 0.03                                   # friction or gain change
+    assert closer(b3, before[3], -plant.kinetic, 0.05)
+    assert closer(b0, before[0], plant.b0, 0.2)
+    assert core.deadband.raw(1.0) < band + 0.02              # its start was on the flat
+
+
+def test_reverses_down_the_ramp_it_climbed():
+    core, plant, t = trained()
+    plant.deg = 6.0
+    start = plant.x + 1.0
+    _, _, t = on_ramp(core, plant, t, 0.35, start, seconds=24.0)
+    _, t = drive(core, plant, lambda s: (0.0, 0.0), 3.0, t0=t)
+    on_grade, settled, t = on_ramp(core, plant, t, -0.3, start, seconds=30.0)
+    assert len(settled) > 10 and min(on_grade) > -0.7 and max(on_grade) < -0.05
+    assert mean(settled) == pytest.approx(-0.3, abs=0.05)
     assert core.n_implausible == 0
-    assert abs(core.model.b1 - b.b1) < 0.1
 
 
 def test_a_start_on_a_hill_is_not_learned_as_a_harder_surface():
     core, plant, t = trained()
-    floor = core.deadband.raw(1.0)
+    band = core.deadband.raw(1.0)
     lunges, launches = list(core.lunge.vals), list(core.launch_time.vals)
-    plant.ramp = lambda x: math.tan(math.radians(6.0))   # parked on a 6 deg hill
+    plant.ramp = lambda x: math.tan(math.radians(6.0))     # parked on a 6 deg hill
     _, t = drive(core, plant, lambda s: (0.0, 0.0), 3.0, t0=t)
-    assert plant.v == 0.0
+    assert plant.v == 0.0                                    # static friction holds it
     for _ in range(3):
         _, t = drive(core, plant, lambda s: (0.3, 0.0), 6.0, t0=t)
-        assert plant.v > 0.15                       # it gets going uphill
+        assert plant.v > 0.15                                # it gets going uphill
         _, t = drive(core, plant, lambda s: (0.0, 0.0), 3.0, t0=t)
-    assert core.deadband.raw(1.0) < floor + 0.05
+    assert core.deadband.raw(1.0) < band + 0.05
     assert list(core.lunge.vals) == lunges
     assert list(core.launch_time.vals) == launches
