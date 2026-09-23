@@ -31,7 +31,10 @@ from .response import CurvatureEnvelope, DeadBand, Model, _Window
 
 SENSE = 'SENSE'
 RUN = 'RUN'
-STATE_VERSION = 5
+# Saved in the version-4 layout (a subset of it), so the previous controller
+# can still load a profile this one wrote: a rollback must not start from
+# priors and then overwrite the learned model.
+STATE_VERSION = 4
 
 
 @dataclass
@@ -979,6 +982,8 @@ class AdaptiveCore:
         lon_ok = self.lon_plausible()
         return {
             'version': STATE_VERSION,
+            'lat_validated': True,
+            'lon_validated': lon_ok,       # "longitudinal" is a usable fit
             'lateral': list(self.lat_pub),
             'n_lat': int(self.lat_pub_n),
             'longitudinal': list(self.lon.theta) if lon_ok else [p.prior_b0, 0.0, 0.0, 0.0],
@@ -999,7 +1004,7 @@ class AdaptiveCore:
         }
 
     def load_state(self, d):
-        """Restore a saved profile (versions 1-5). Returns False, changing
+        """Restore a saved profile (versions 1-4). Returns False, changing
         nothing that matters, if the file is not a valid profile.
 
         Covariances re-open to a fresh model's: the parameters are probably
@@ -1009,7 +1014,7 @@ class AdaptiveCore:
         that was only a training candidate is adopted if it is physically a
         car and agrees with that file's measured cruise wire.
         """
-        if not isinstance(d, dict) or d.get('version') not in (1, 2, 3, 4, 5):
+        if not isinstance(d, dict) or d.get('version') not in (1, 2, 3, 4):
             return False
         lat, lon = d.get('lateral'), d.get('longitudinal')
         if not isinstance(lat, list) or len(lat) not in (3, 4, 6) or not finite(*lat):

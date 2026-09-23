@@ -88,10 +88,11 @@ value is acknowledged, retried, and read back every 30 s.
 
 `state_file` (`~/.ros/ackermann_adaptive_controller.yaml`) is written atomically
 every `save_period` s and at shutdown, never while the steering model is
-implausible (a dead servo must not become permanent). Files from versions 1-4
-load: old layouts are expanded, unvalidated envelope evidence is dropped, and a
-version-4 throttle training fit is adopted if it matches that file's measured
-cruise wire.
+implausible (a dead servo must not become permanent). It is written in the
+version-4 layout, so the previous controller can still load it after a
+rollback. Files from versions 1-4 load: old layouts are expanded, unvalidated
+envelope evidence is dropped, and a version-4 throttle training fit is adopted
+if it matches that file's measured cruise wire.
 
 ## Code
 
