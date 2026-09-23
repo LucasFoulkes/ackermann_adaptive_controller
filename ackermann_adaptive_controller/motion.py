@@ -54,22 +54,3 @@ def forward_axis(qx, qy, qz, qw):
     return (1.0 - 2.0 * (qy * qy + qz * qz),
             2.0 * (qx * qy + qz * qw),
             2.0 * (qx * qz - qy * qw))
-
-
-class CommandHistory:
-    """Commands at their receipt time, for matching delayed odometry samples."""
-    def __init__(self, timeout):
-        from collections import deque
-        self.samples = deque(maxlen=2048)
-        self.timeout = timeout
-
-    def add(self, stamp, linear, angular):
-        if self.samples and stamp < self.samples[-1][0]:
-            self.samples.clear()
-        self.samples.append((stamp, linear, angular))
-
-    def at(self, stamp):
-        for t, linear, angular in reversed(self.samples):
-            if t <= stamp:
-                return (linear, angular) if stamp - t < self.timeout else (0., 0.)
-        return (None, None)
