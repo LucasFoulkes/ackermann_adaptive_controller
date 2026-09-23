@@ -16,7 +16,8 @@ import math
 from collections import deque
 from dataclasses import dataclass, field
 from .model_checks import lon_sane
-from .math_utils import finite, clamp, wrap, sgn, sane_gain_cells, _span, _load_span, _stddev
+import statistics
+from .math_utils import finite, clamp, wrap, sgn, sane_gain_cells, _span, _load_span
 from .policy import Policy
 from .identification import RLS, DelayBank
 from .validated_identification import ValidatedDelayBank, ValidatedSteeringBank
@@ -897,10 +898,10 @@ class AdaptiveCore(DrivingControl):
         self._psi_diffs.append(psidot_raw * dt)
 
         if elapsed > p.t_sense and len(self._v_samples) >= 5:
-            self.sigma_v = _stddev(self._v_samples)
+            self.sigma_v = statistics.stdev(self._v_samples)
             nonzero = [abs(s) for s in self._v_samples if s != 0.0]
             self.tick = min(nonzero) if nonzero else 0.0
-            self.sigma_psi = _stddev(self._psi_diffs) / math.sqrt(2.0)
+            self.sigma_psi = statistics.stdev(self._psi_diffs) / math.sqrt(2.0)
 
             # Everything downstream is derived from the measurement.
             self._update_gates()
@@ -1709,4 +1710,4 @@ class AdaptiveCore(DrivingControl):
         return True
 
     def _running_sigma(self):
-        return _stddev(self._v_samples) if len(self._v_samples) >= 3 else None
+        return statistics.stdev(self._v_samples) if len(self._v_samples) >= 3 else None

@@ -1,10 +1,5 @@
 """Pure physical plausibility checks for learned throttle models."""
-import math
-
-
-def finite(*values):
-    return all(isinstance(value, (int, float)) and not isinstance(value, bool)
-               and math.isfinite(value) for value in values)
+from .math_utils import finite
 
 
 def lon_sane(b, vl_lo, vl_hi, policy, v_op, breakaway=None):

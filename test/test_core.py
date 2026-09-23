@@ -265,9 +265,11 @@ def test_non_finite_input_fails_to_zero():
     assert -1.0 <= out.drive <= 1.0
 
 
-def test_clamp_treats_nan_as_zero():
+def test_clamp_maps_nan_to_the_in_range_value_nearest_zero():
     # plain min/max would let a NaN through as a full-scale command
     assert clamp(float('nan'), -1.0, 1.0) == 0.0
+    assert clamp(float('nan'), 0.5, 2.0) == 0.5      # never a zero divisor
+    assert clamp(float('inf'), -1.0, 1.0) == 1.0
 
 
 def test_stall_reflex_escalates_in_the_commanded_direction():

@@ -3,7 +3,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from collections import deque
-from .math_utils import finite, clamp, sgn, _stddev, sane_gain_cells
+import statistics
+from .math_utils import finite, clamp, sgn, sane_gain_cells
 
 @dataclass
 class Model:
@@ -56,13 +57,7 @@ class _Window:
 
     @property
     def value(self):
-        if not self.vals:
-            return None
-        ordered = sorted(self.vals)
-        n = len(ordered)
-        mid = n // 2
-        return ordered[mid] if n % 2 else 0.5 * (ordered[mid - 1] +
-                                                 ordered[mid])
+        return statistics.median(self.vals) if self.vals else None
 
 
 class CurvatureEnvelope:
@@ -329,12 +324,6 @@ class DeadBand:
     def _recent_ub(self, direction):
         return self.fwd_recent_ub if direction > 0.0 else self.rev_recent_ub
 
-    @staticmethod
-    def _median(vals):
-        vals = sorted(vals)
-        n = len(vals)
-        return vals[n // 2] if n % 2 else 0.5 * (vals[n // 2 - 1] + vals[n // 2])
-
     def recent(self, direction):
         """Breakaway on the surface under the wheels: the median of the
         last few slow starts, lowered by any fast start since (its wire
@@ -343,7 +332,7 @@ class DeadBand:
         slow, fast = self._recent_win(direction), self._recent_ub(direction)
         if len(slow) + len(fast) < 2:
             return None
-        estimate = self._median(slow) if slow else None
+        estimate = statistics.median(slow) if slow else None
         if fast:
             bound = min(fast)
             estimate = bound if estimate is None else min(estimate, bound)

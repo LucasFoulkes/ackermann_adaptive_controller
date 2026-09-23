@@ -9,9 +9,10 @@ def finite(*vals):
 
 
 def clamp(x, lo, hi):
-    """Clamp with NaN treated as the low bound rather than passing through."""
-    if not math.isfinite(x):
-        return 0.0
+    """Clamp into [lo, hi]. NaN maps to the in-range value nearest zero, so
+    a corrupt actuator command becomes "off", never full scale."""
+    if x != x:
+        x = 0.0
     return lo if x < lo else (hi if x > hi else x)
 
 
@@ -91,12 +92,3 @@ def _load_span(v):
     if isinstance(v, list) and len(v) == 2 and finite(*v) and v[0] <= v[1]:
         return float(v[0]), float(v[1])
     return None, None
-
-
-def _stddev(xs):
-    n = len(xs)
-    if n < 2:
-        return 0.0
-    mean = sum(xs) / n
-    var = sum((x - mean) ** 2 for x in xs) / (n - 1)
-    return math.sqrt(max(var, 0.0))
