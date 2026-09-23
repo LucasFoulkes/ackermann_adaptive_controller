@@ -33,7 +33,7 @@ def ramp(x0, length, deg):
 
 def trained():
     """A controller that learned on flat ground from ordinary stop-go driving."""
-    core = AdaptiveCore(Policy(enable_dither=False))
+    core = AdaptiveCore(Policy())
     plant = HillPlant()
     t = settle_sense(core, plant)
     for v in (0.3, 0, 0.5, 0, -0.3, 0, 0.35, 0, 0.6, 0, -0.4, 0, 0.3, 0, 0.45, 0):

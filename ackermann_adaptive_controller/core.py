@@ -4,8 +4,7 @@
 
 """Odometry-feedback actuator control and lifecycle of the learned vehicle model.
 
-SENSE measures stationary noise, RUN learns from requested driving, and CAL
-runs only on an explicit commissioning request. Steering response is learned
+SENSE measures stationary noise; RUN learns from requested driving. Steering response is learned
 per travel direction and steering side; throttle response includes friction
 and delay. Production uses timestamped serial-delivery history. The pure
 Python plant tests can provide synchronous applied commands directly.
@@ -30,7 +29,6 @@ GRAVITY = 9.81
 # Grade (sin of pitch) above which starts are not surface evidence.
 SLOPE_SKIP = 0.035
 SENSE = 'SENSE'
-CAL = 'CAL'
 RUN = 'RUN'
 
 
@@ -52,7 +50,6 @@ class Output:
     envelope_confirmed: bool = False
     breakaway: float = 0.0
     steering_fault: bool = False
-    drive_fault: str = ''
     deadband_fwd: float = 0.0
     deadband_rev: float = 0.0
     steer_wait: bool = False      # throttle held while the wheels turn
@@ -98,7 +95,6 @@ class AdaptiveCore(DrivingControl):
         self.gate_s = 0.0
         self.alpha = 0.33
         self.lam = 0.999
-        self.dither = 0.0
         # The operating speed: the one learned SCALE every speed-shaped
         # threshold is a fraction of. A high-water mark of what the vehicle
         # is commanded (ACTIVE) or seen to hold (PASSIVE, CAL), forgotten at
@@ -302,37 +298,10 @@ class AdaptiveCore(DrivingControl):
         self._sign_num = None
         self._sign_den = None
         self._sign_n = 0
-        # The same model-free witness for the throttle: sum of ud(t - d) *
-        # vdot per candidate delay. Its peak across the grid is the
-        # cross-correlation delay estimate, which is what CAL trusts: the
-        # FITTED gains stopped peaking at the aligned delay once a2 was
-        # projected (the absorber inflates a misaligned candidate's cell),
-        # while the raw sums peaked at 1.01 / 1.52 / 2.28 s for plants at
-        # 0.8 / 1.2 / 2.0 s (08-29 bench).
-        self._lon_corr = None
-        # The throttle sign is the interface contract (positive wire is
-        # forward), verified by CAL rather than compensated: a car that
-        # backs away from +0.42 wire, or does not move at all, is wiring,
-        # and the actuators are held at zero until a reset or another CAL.
-        self.drive_fault = ''
 
     def _enter(self, phase, t):
         self.phase = phase
         self.phase_t0 = t
-
-    def start_cal(self):
-        """Begin the scripted calibration wiggle at the next odometry sample.
-
-        ``phase_t0`` is left unset so :meth:`step` stamps it from the next
-        odometry stamp — the clock this whole core runs on. Stamping it from
-        the caller's clock mixed timebases: under bag replay or sim time the
-        wiggle either ended instantly or never.
-        """
-        self._enter(CAL, None)
-        self.drive_fault = ''
-        self._cal_stage = 'signs'
-        self._cal_t0 = None
-        self._cal_sub = None
 
     @property
     def prior_a0(self):
@@ -341,19 +310,6 @@ class AdaptiveCore(DrivingControl):
         if self.steer_sign is None:
             return p.prior_a0
         return self.steer_sign * abs(p.prior_a0)
-
-    def witness_delay(self, axis):
-        """The cross-correlation delay estimate for 'lat' or 'lon': the
-        candidate whose model-free witness sum has the largest magnitude,
-        or None before there is any."""
-        if axis == 'lat':
-            sums, bank = self._sign_num, self.lat_bank
-        else:
-            sums, bank = self._lon_corr, self.lon_bank
-        if not sums or not any(sums):
-            return None
-        i = max(range(len(sums)), key=lambda k: abs(sums[k]))
-        return bank.delays[i]
 
     def _establish_sign(self):
         """Lock the servo's direction from the command-curvature witness.
@@ -936,16 +892,7 @@ class AdaptiveCore(DrivingControl):
         if self.steer_sign is None:
             self._establish_sign()
 
-        # ---------- PHASE 2: CAL ------------------------------------------
-        if self.phase == CAL:
-            us, ud, done = self._cal(t)
-            if done:
-                self._finish_cal(t)
-            return self._publish(us, ud, learning, False, dt)
-
         # ---------- PHASE 3: RUN ------------------------------------------
-        if self.drive_fault:
-            return self._safe_output()
         us, ud = self._run(self.v_fb, cmd_v, cmd_w, dt)
         us, ud, stalled = self._reflex(us, ud, self.v_fb, cmd_v, t, dt)
         return self._publish(us, ud, learning, stalled, dt)
@@ -978,10 +925,7 @@ class AdaptiveCore(DrivingControl):
             self.lam = math.exp(math.log(0.5) * self.dt / p.t_forget)
             self.v_prev = v
             self._v_prev_t = t
-            if p.enable_calibration:
-                self.start_cal()
-            else:
-                self._enter(RUN, t)
+            self._enter(RUN, t)
         return self._safe_output()
 
     def _update_scale(self, cmd_v, passive):
@@ -1006,7 +950,7 @@ class AdaptiveCore(DrivingControl):
         # zero, and a scale of 7 mm/s would put the gates under the noise.
         if cmd_v != 0.0:
             seen = abs(cmd_v)
-        elif (passive or self.phase == CAL) and self.rolling:
+        elif passive and self.rolling:
             seen = abs(self._held_speed())
         else:
             seen = 0.0
@@ -1272,15 +1216,6 @@ class AdaptiveCore(DrivingControl):
             generation = getattr(self.lon_bank, 'promotions', 0)
             if self.lon_bank.update(phi_lon, self.vdot, self.lam, self.dt):
                 ok = True
-                if self._lon_corr is None:
-                    self._lon_corr = [0.0] * len(self.lon_bank.delays)
-                for k, dk in enumerate(self.lon_bank.delays):
-                    if self._roll_since is not None \
-                            and self.now - dk < self._roll_since:
-                        continue            # same lookback rule as phi_lon
-                    dd = self._delayed_cmd(dk)
-                    if dd is not None:
-                        self._lon_corr[k] += dd[1] * self.vdot
                 self.qd_lo, self.qd_hi = _span(self.qd_lo, self.qd_hi,
                                                self.qd)
                 self.vl_lo, self.vl_hi = _span(self.vl_lo, self.vl_hi,
@@ -1368,100 +1303,6 @@ class AdaptiveCore(DrivingControl):
                     self._sign_n += 1
         return ok
 
-    def _cal(self, t):
-        """Staged wiggle; returns (us, ud, done). Time-based within a stage
-        so it is identical at any odometry rate; stages exit on evidence,
-        with t_cal as the timeout.
-
-        signs    throttle ramps 0.10 -> 0.60 over 2 s, then holds cal_drive
-                 under a cal_steer wiggle until the steering-sign witness
-                 locks. On exit the held speed says which way the car
-                 answered a positive wire: backwards or not at all is a
-                 throttle fault and CAL ends here (RUN, actuators zero).
-        gains    the same wiggle at twice the amplitude (at most full
-                 lock), until the lateral fit is ready to be inverted.
-        reverse  brake to a stop, one cal_reverse-second pulse of
-                 -cal_drive straight back, brake again.
-        """
-        p = self.policy
-        if self._cal_t0 is None:
-            self._cal_t0 = t
-        tc = t - self._cal_t0
-        stage = self._cal_stage
-
-        def next_stage(name):
-            self._cal_stage, self._cal_t0, self._cal_sub = name, t, None
-
-        def wiggle(amp):
-            return (amp * math.sin(2.0 * math.pi * 0.55 * tc)
-                    + 0.16 * math.sin(2.0 * math.pi * 0.19 * tc))
-
-        if stage == 'signs':
-            if tc < 2.0:
-                return 0.0, 0.10 + 0.25 * tc, False
-            # the witness needs wiggle samples: at least one settling
-            # window past the ramp before its verdict can count
-            settled = tc >= 2.0 + self.lat_bank.delay + p.tau_s
-            if (settled and self.steer_sign is not None) or tc > p.t_cal:
-                v = self._held_speed()
-                if abs(v) <= self.gate_d:
-                    self.drive_fault = 'no motion from +%.2f wire' % p.cal_drive
-                elif v < 0.0:
-                    self.drive_fault = ('inverted: +%.2f wire drove %.2f m/s'
-                                        % (p.cal_drive, v))
-                if self.drive_fault:
-                    return 0.0, 0.0, True
-                next_stage('gains')
-                return wiggle(p.cal_steer), p.cal_drive, False
-            return wiggle(p.cal_steer), p.cal_drive, False
-
-        if stage == 'gains':
-            if self.ready_lat or tc > p.t_cal:
-                next_stage('reverse')
-                self._cal_sub = 'brake'
-                return 0.0, 0.0, False
-            return wiggle(min(1.0, 2.0 * p.cal_steer)), p.cal_drive, False
-
-        # stage == 'reverse'
-        if self._cal_sub == 'brake':
-            if not self.rolling or tc > p.t_cal:
-                self._cal_sub, self._cal_t0 = 'pulse', t
-            return 0.0, 0.0, False
-        if self._cal_sub == 'pulse':
-            if tc > p.cal_reverse:
-                self._cal_sub, self._cal_t0 = 'stop', t
-                return 0.0, 0.0, False
-            return 0.0, -p.cal_drive, False
-        # 'stop': done once the car has come to rest (or the timeout)
-        return 0.0, 0.0, (not self.rolling) or tc > p.t_cal
-
-    def _finish_cal(self, t):
-        """Size the dither from measurements, seen THROUGH the learned
-        gain, and enter RUN. The signs were settled by the stages.
-
-        The delay banks jump to their cross-correlation peak here -- the
-        model-free witness sums (witness_delay), not the fitted gains: the
-        wiggle is a DESIGNED excitation (0.55 Hz, a quarter turn of phase
-        per 0.45 s of delay) that separates the candidates as ordinary
-        driving does not, and it is free of the rotation artefacts that
-        made a Nav2-driven switch untrustworthy (08-29 drive). In RUN the
-        banks only follow a sustained lead (DelayBank.update).
-        """
-        self._establish_sign()
-        for axis, bank in (('lat', self.lat_bank), ('lon', self.lon_bank)):
-            d = self.witness_delay(axis)
-            if d is not None:
-                bank.set_delay(d)
-                bank._lead = (None, 0)
-            else:
-                bank.jump_to_peak()
-        self._cal_stage = self._cal_sub = None
-        b0 = self.rls_lon.theta[0]
-        self.dither = clamp(
-            5.0 * max(self.tick, self.sigma_v) * 4.4 / max(abs(b0), 1.0),
-            0.03, 0.12)
-        self._enter(RUN, t)
-
     def _publish(self, us, ud, learning, stalled, dt):
         us = clamp(us, -1.0, 1.0)
         ud = clamp(ud, -1.0, 1.0)
@@ -1507,7 +1348,6 @@ class AdaptiveCore(DrivingControl):
                       envelope_confirmed=self.envelope.confirmed,
                       breakaway=self.breakaway,
                       steering_fault=self.steering_fault,
-                      drive_fault=self.drive_fault,
                       deadband_fwd=self.deadband.value(1.0),
                       deadband_rev=self.deadband.value(-1.0),
                       steer_wait=self._steer_wait)
@@ -1558,7 +1398,6 @@ class AdaptiveCore(DrivingControl):
                       envelope_confirmed=self.envelope.confirmed,
                       breakaway=self.breakaway,
                       steering_fault=self.steering_fault,
-                      drive_fault=self.drive_fault,
                       deadband_fwd=self.deadband.value(1.0),
                       deadband_rev=self.deadband.value(-1.0))
 
@@ -1577,7 +1416,6 @@ class AdaptiveCore(DrivingControl):
                       envelope_confirmed=self.envelope.confirmed,
                       breakaway=self.breakaway,
                       steering_fault=self.steering_fault,
-                      drive_fault=self.drive_fault,
                       deadband_fwd=self.deadband.value(1.0),
                       deadband_rev=self.deadband.value(-1.0))
 
@@ -1620,7 +1458,7 @@ class AdaptiveCore(DrivingControl):
         fault); 0.0 outside RUN and while the odometry or the throttle is
         faulted -- states in which the actuators are already held at zero.
         """
-        if self.phase != RUN or not self.odom_ok or self.drive_fault:
+        if self.phase != RUN or not self.odom_ok:
             return 0.0
         earned = (self.ready_lat and self.ready_lon and self.plausible()
                   and self.lon_plausible() and not self.steering_fault)

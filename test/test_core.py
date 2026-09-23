@@ -8,7 +8,7 @@ import math
 
 import pytest
 
-from ackermann_adaptive_controller.core import (CAL, RUN, SENSE, AdaptiveCore, DelayBank,
+from ackermann_adaptive_controller.core import (RUN, SENSE, AdaptiveCore, DelayBank,
                                             Policy, RLS, TwistEstimator, clamp,
                                             lon_sane, sane_gain_cells)
 from plant import Plant, drive, settle_sense
@@ -341,44 +341,6 @@ def test_standstill_yaw_command_does_not_divide_by_zero():
 
 
 # -- calibration -----------------------------------------------------------
-
-def run_cal(core, plant, t, max_s=40.0, dt=0.1):
-    """Drive with no command until CAL hands over to RUN; returns t and
-    the stages seen, in order."""
-    stages = []
-    end = t + max_s
-    while core.phase == CAL and t < end:
-        if core._cal_stage and (not stages or stages[-1] != core._cal_stage):
-            stages.append(core._cal_stage)
-        _, t = drive(core, plant, lambda s: (0.0, 0.0), dt, t0=t, dt=dt)
-    return t, stages
-
-
-def test_calibration_phase_runs_and_exits():
-    core = AdaptiveCore(Policy(enable_calibration=True))
-    plant = Plant()
-    t = settle_sense(core, plant)
-    assert core.phase == CAL
-    t, stages = run_cal(core, plant, t)
-    assert core.phase == RUN
-    assert stages == ['signs', 'gains', 'reverse'], stages
-    assert 0.03 <= core.dither <= 0.12
-    # what the stages bought: a locked sign, a lateral fit ready to be
-    # inverted, and reverse data so b3 and b1 are separable
-    assert core.steer_sign == 1.0
-    assert core.ready_lat
-    assert core.vl_lo is not None and core.vl_lo < 0.0, core.vl_lo
-    # (this plant has no Coulomb friction, so the final stop stage runs to
-    # its timeout while the car coasts; a real car stops on b3)
-
-
-def test_calibration_is_off_by_default():
-    core = AdaptiveCore()
-    plant = Plant()
-    settle_sense(core, plant)
-    assert core.phase == RUN
-    assert core.dither == 0.0
-
 
 # -- estimator and learner units ------------------------------------------
 
@@ -753,8 +715,6 @@ def test_stall_reflex_fires_at_nav2_speeds():
     # the reflex NEVER engaged; now it must escalate well past the PI level
     assert engaged
     assert peak > 0.45, peak
-
-
 
 
 def test_normal_cruise_is_not_mistaken_for_a_stall():
@@ -1191,10 +1151,7 @@ def test_cruise_does_not_chatter_at_robot_noise_levels():
     assert sum(vs) / len(vs) == pytest.approx(0.32, abs=0.10)
 
 
-
 # -- regression: "lunges once then doesn't move" ----------------------------
-
-
 
 
 # -- regression: odometry noise must not poison the breakaway estimate -----
@@ -1669,24 +1626,6 @@ def test_the_command_to_response_delay_is_learned():
     assert slow.model.a0 == pytest.approx(ps.a0, rel=0.4)
 
 
-def test_calibration_puts_the_banks_on_their_delay_peak():
-    """A 0.4 s transport delay on top of the actuator and sensor filters:
-    the wiggle must leave the lateral bank past the 0.45 prior."""
-    core = AdaptiveCore(Policy(enable_calibration=True))
-    plant = Plant(pose_noise=0.002)
-    plant.delay = 0.40
-    t = settle_sense(core, plant)
-    run_cal(core, plant, t)
-    assert core.phase == RUN and not core.drive_fault
-    assert core.lat_bank.delay > core.policy.lat_delay, core.lat_bank.delay
-    # and a snappy plant is left at or below it
-    core2 = AdaptiveCore(Policy(enable_calibration=True))
-    plant2 = Plant(pose_noise=0.002)
-    t = settle_sense(core2, plant2)
-    run_cal(core2, plant2, t)
-    assert core2.lat_bank.delay <= core2.policy.lat_delay
-
-
 def test_start_feedforward_is_the_learned_breakaway_not_a_preset():
     core = AdaptiveCore()
     plant = Plant()
@@ -1941,8 +1880,6 @@ def test_differencing_remains_the_fallback():
     assert core.v > 0.2                 # no twist given: differenced, moving
 
 
-
-
 # -- regression: 08-28 sign poisoning that survived persistence -------------
 
 POISONED_LAT_0828 = [2.17, -4.55, -2.50, 4.32, 0.26, -3.38]   # saved 01:01
@@ -2116,7 +2053,6 @@ def test_loaded_poison_is_sanitised_before_seeding_the_learner():
     assert m.b0 == fresh.policy.prior_b0 and m.b2 == 0.0
 
 
-
 def test_braking_a_rolling_car_does_not_cross_the_reverse_dead_band():
     """22:35 relay: with dead-band evidence, a small negative correction
     while rolling forward became reverse torque. Braking is linear."""
@@ -2138,7 +2074,6 @@ def test_braking_a_rolling_car_does_not_cross_the_reverse_dead_band():
     core.rolling = True
     _, ud = core._run(0.5, 0.32, 0.0, 0.1)
     assert -0.12 < ud < 0.0, ud
-
 
 
 # -- regression: moving reversal is braking, not a launch (08-28 22:46) -----
@@ -2437,25 +2372,6 @@ def test_large_fast_vehicle_learns_and_tracks():
     assert core.psidot == pytest.approx(0.15, rel=0.30), core.psidot
 
 
-def test_long_delay_is_found_from_a_wide_bank():
-    """This robot's own scale, but 0.8-2.0 s of command-to-response delay,
-    either servo polarity: CAL (the designed excitation) must leave the
-    lateral bank past the prior AND lock the right sign -- a witness on
-    the prior's 0.45 s was 150 degrees out of phase with the 0.55 Hz
-    wiggle at 1.2 s and locked a correctly wired car inverted."""
-    for delay in (0.8, 1.2, 2.0):
-        for polarity in (1.0, -1.0):
-            core = AdaptiveCore(Policy(enable_calibration=True))
-            plant = Plant(a=(1.30 * polarity, 0.04, 0.30 * polarity),
-                          pose_noise=0.002)
-            plant.delay = delay
-            t = settle_sense(core, plant)
-            run_cal(core, plant, t)
-            assert core.phase == RUN and not core.drive_fault, (delay, polarity)
-            assert core.steer_sign == polarity, (delay, polarity, core.model)
-            assert core.lat_bank.delay > core.policy.lat_delay, (delay, polarity)
-
-
 def test_old_state_file_with_a_polluted_span_does_not_set_the_gates():
     """This robot's own state file, 08-29 13:45: no v_op yet, and a held-
     speed span of -1.58..1.81 m/s left by ICP jumps from before
@@ -2490,43 +2406,6 @@ def test_old_state_file_with_a_polluted_span_does_not_set_the_gates():
 
 
 # -- bootstrap on an unknown vehicle: CAL establishes the signs ---------------
-
-def test_calibration_establishes_an_inverted_steering_sign_and_defends_it():
-    """The servo turns the other way from the declared prior. CAL's wiggle
-    teaches the forward cells negative; the sign is then ESTABLISHED, so a
-    later persisted 2-2 split resolves to the real servo, where the old
-    rule resolved it to the prior's sign -- a permanently inverted car."""
-    core = AdaptiveCore(Policy(enable_calibration=True))
-    plant = Plant(a=(-1.30, 0.04, 0.30))
-    t = settle_sense(core, plant)
-    assert core.phase == CAL and core.steer_sign is None
-    t, stages = run_cal(core, plant, t)
-    assert core.phase == RUN
-    assert not core.drive_fault
-    # the signs stage alone is enough: the sign is known before the first
-    # leg, and the stages ran to completion
-    assert core.steer_sign == -1.0, (core._sign_n, core.model)
-    assert stages == ['signs', 'gains', 'reverse'], stages
-    assert core.prior_a0 < 0.0
-    # persisted, and a tie in the file resolves to the established sign
-    saved = core.state()
-    assert saved['steer_sign'] == -1.0
-    tie = dict(saved, lateral=[+2.17, -4.55, -2.50, +4.32, 0.0, -0.3])
-    fresh = AdaptiveCore()
-    assert fresh.load_state(tie)
-    assert fresh.steer_sign == -1.0
-    assert all(c < 0.0 for c in fresh.rls_lat.theta[:4]), fresh.rls_lat.theta
-    # ...whereas without the established sign the same tie went positive
-    naive = AdaptiveCore()
-    assert naive.load_state(dict(tie, steer_sign=None))
-    assert all(c > 0.0 for c in naive.rls_lat.theta[:4])
-    # and the restored inverted car steers correctly from the first tick,
-    # before it is ready: the bootstrap gain carries the sign
-    fresh.v = fresh.v_fb = 0.4
-    fresh.rls_lat.count = 0
-    us, _ = fresh._run(0.4, 0.3, 0.5, 0.1)    # left turn on an inverted servo
-    assert us < 0.0, us
-
 
 def test_sign_is_established_from_ordinary_driving_too():
     core = AdaptiveCore()
@@ -2564,29 +2443,6 @@ def test_sign_is_not_established_from_a_split_vote():
     core._establish_sign()
     assert core.steer_sign == -1.0
     assert core.prior_a0 == -abs(p.prior_a0)
-
-
-def test_calibration_refuses_an_inverted_or_dead_throttle():
-    for label, b in (('inverted', (-2.20, 0.0, -0.35)), ('dead', (0.0, 0.0, -0.35))):
-        core = AdaptiveCore(Policy(enable_calibration=True))
-        plant = Plant(b=b)
-        t = settle_sense(core, plant)
-        t, stages = run_cal(core, plant, t)
-        assert core.phase == RUN
-        assert stages == ['signs'], stages            # aborted at the check
-        assert core.drive_fault, label
-        assert (label in core.drive_fault) or ('no motion' in core.drive_fault)
-        out, t = drive(core, plant, lambda s: (0.5, 0.0), 5.0, t0=t)
-        assert out.drive == 0.0 and out.steer == 0.0 and out.drive_fault
-        # a reset, or asking for calibration again, clears it
-        core.start_cal()
-        assert not core.drive_fault
-    # and a healthy car passes
-    core = AdaptiveCore(Policy(enable_calibration=True))
-    plant = Plant()
-    t = settle_sense(core, plant)
-    run_cal(core, plant, t)
-    assert core.phase == RUN and not core.drive_fault
 
 
 # -- step 3: gains from the learned delay, launch floor from evidence -------
@@ -2781,9 +2637,6 @@ def test_authority_is_earned_by_a_ready_plausible_model():
     core.steering_fault = False
     core.odom_ok = False
     assert core.authority() == 0.0                       # actuators at zero anyway
-    core.odom_ok = True
-    core.drive_fault = 'inverted'
-    assert core.authority() == 0.0
 
 
 # -- 08-29 drive: rotation artefacts must not reach v_op, the banks, the radius --
@@ -3421,16 +3274,6 @@ def _ahead(plant, along, lateral):
     return (plant.x + along * c - lateral * s, plant.y + along * s + lateral * c)
 
 
-
-
-
-
-
-
-
-
-
-
 def test_stopping_distance_matches_the_goal_tolerance_push():
     core, plant = _cruising(seconds=20.0)
     d = core.stopping_distance()
@@ -3505,7 +3348,7 @@ def test_reversal_requires_a_settled_stop_before_opposite_launch(direction):
 
 
 def test_recorded_start_model_cruises_without_launch_drop_cycles():
-    core = AdaptiveCore(Policy(enable_dither=False))
+    core = AdaptiveCore(Policy())
     plant = Sticky(breakaway=.22, b=(4., 0., -.2), pose_noise=.0005)
     plant.kinetic = .8
     t = settle_sense(core, plant)

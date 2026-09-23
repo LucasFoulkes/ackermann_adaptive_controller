@@ -41,16 +41,15 @@ new reverse evidence accumulates during normal driving.
 ## Modes and files
 
 `robot.launch.py` defaults active, but no movement is initiated without a motion
-request. Standalone node defaults passive. Calibration runs only when requested:
+request. Standalone node defaults passive. There is no calibration routine: the
+controller learns from ordinary driving.
 
 ```sh
 ros2 service call /ackermann_adaptive_controller/set_active std_srvs/srv/SetBool '{data: false}'
-ros2 service call /ackermann_adaptive_controller/calibrate std_srvs/srv/Trigger '{}'
 ```
 
-Calibration requires active mode and completed stationary sensing. `/reset`
-forgets the model, clears faults, and returns passive. A ROS clock reset requires
-an explicit controller reset or a fresh launch.
+`/reset` forgets the model, clears faults, and returns passive. A ROS clock reset
+requires an explicit controller reset or a fresh launch.
 
 The learned profile is `~/.ros/ackermann_adaptive_controller.yaml`; normal code
 updates preserve it. Flight data is `~/.ros/ackermann_flight.csv`. Both writes

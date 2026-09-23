@@ -2,7 +2,7 @@ import json, math
 from ackermann_adaptive_controller.core import AdaptiveCore, Policy
 
 def trial(direction=-1., kinetic=.30, static=.45):
-    core=AdaptiveCore(Policy(enable_dither=False,validate_lon=True))
+    core=AdaptiveCore(Policy(validate_lon=True))
     dt=1/7.5;t=0.;x=0.;v=0.;q=0.;rows=[]
     for _ in range(30):
         t+=dt;core.step(t,x,0.,0.,0.,0.)

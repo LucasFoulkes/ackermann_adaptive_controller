@@ -9,7 +9,6 @@ from .math_utils import finite, clamp, wrap, sgn, sane_gain_cells
 GRAVITY = 9.81
 
 RUN = 'RUN'
-CAL = 'CAL'
 
 class DrivingControl:
     def _lon_divisor(self, b0, lon_ok):
@@ -484,8 +483,6 @@ class DrivingControl:
         # Gravity feedforward: always, whatever the direction of travel.
         gff = self.gravity_wire()
         ud += gff
-        if p.enable_dither and self.dither > 0.0:
-            ud += self.dither * math.sin(2.0 * math.pi * 0.7 * self.now)
         raw = ud + self.iv
         ud = clamp(raw, -1.0, 1.0)
         self._clip = sgn(raw - ud)

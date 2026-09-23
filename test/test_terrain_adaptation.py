@@ -100,7 +100,7 @@ def test_production_validation_learns_steering_without_radius_explosion():
 
 @pytest.mark.parametrize('direction',[-1.,1.])
 def test_heavy_start_can_cross_old_ceiling_then_stop_normally(direction):
-    c=AdaptiveCore(Policy(launch_effort_limit=.85,enable_dither=False));dt=.1;t=0.;x=v=q=0.
+    c=AdaptiveCore(Policy(launch_effort_limit=.85));dt=.1;t=0.;x=v=q=0.
     for _ in range(30):t+=dt;c.step(t,x,0.,0.,0.,0.)
     for _ in range(30):
         c.deadband.observe(direction,.34)

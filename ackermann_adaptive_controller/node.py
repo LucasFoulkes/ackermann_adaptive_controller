@@ -37,7 +37,7 @@ from std_srvs.srv import SetBool, Trigger
 
 import yaml
 
-from .core import CAL, RUN, AdaptiveCore, Policy, finite
+from .core import RUN, AdaptiveCore, Policy, finite
 
 PUBLISH_HZ = 50.0
 
@@ -45,7 +45,7 @@ PUBLISH_HZ = 50.0
 # the two cannot drift apart: this node once declared v_eff_floor=0.4 against
 # a core default of 0.12 -- the value the comments blame for weaving.
 POLICY_PARAMS = (
-    'enable_calibration', 'enable_dither', 't_sense', 't_cal', 't_forget',
+    't_sense', 't_forget',
     'tau_s', 'tau_d', 'kp_delay_product', 'ti_delay_ratio',
     'kw_delay_product', 'sensor_tau', 'prior_a0', 'prior_b0',
     'v_eff_floor_frac', 'stall_cmd_frac', 'iv_max', 'iw_max_frac',
@@ -61,7 +61,6 @@ POLICY_PARAMS = (
     'sign_agreement', 'ready_lon_samples',
     'ready_lon_qd_span', 'ready_lon_v_span_frac', 'stall_time',
     'blocked_retries', 'blocked_hold', 'odom_timeout_steps',
-    'cal_steer', 'cal_drive', 'cal_reverse',
     'delay_spread', 'delay_min', 'delay_max', 'delay_ew_tau',
     'delay_switch_margin', 'validate_lon', 'validate_lat',
     'odom_glitch_margin', 'odom_glitch_trip', 'odom_recover_time',
@@ -168,7 +167,6 @@ class AckermannAdaptiveController(Node):
         self.io = BackgroundIO()
         self._warned_implausible = False
         self._warned_fault = False
-        self._warned_drive_fault = False
         self.delivery = DeliveryHistory()
         self._flight = None
         path = str(g['flight_log'])
@@ -202,12 +200,6 @@ class AckermannAdaptiveController(Node):
                 self.get_logger().info(f'flight log: {path}')
             except OSError as exc:
                 self.get_logger().warn(f'no flight log: {exc}')
-        # No autonomous calibration, by the operator's explicit decision
-        # (2026-08-30): a robot must not drive itself unprompted, state
-        # file or none. A fresh vehicle learns from the goals it is given
-        # -- the priors carry the first legs -- and the staged CAL wiggle
-        # exists ONLY behind the ~/calibrate service, where invoking it IS
-        # the consent.
         self._load_state()
 
         self.active = bool(g['start_active'])
@@ -263,7 +255,6 @@ class AckermannAdaptiveController(Node):
         self._stalled_flag = False
 
         self.create_service(SetBool, '~/set_active', self.srv_set_active)
-        self.create_service(Trigger, '~/calibrate', self.srv_calibrate)
         self.create_service(Trigger, '~/reset', self.srv_reset)
 
         self.create_timer(1.0 / PUBLISH_HZ, self.on_publish_tick)
@@ -278,8 +269,7 @@ class AckermannAdaptiveController(Node):
             f"{' (twist from message)' if self.use_odom_twist else ''} "
             f"cmd_vel={g['cmd_vel_topic']} "
             f"-> {self.steering_topic}, {self.throttle_topic} | "
-            f"mode={'ACTIVE' if self.active else 'PASSIVE'} "
-            f"calibration={'on' if g['enable_calibration'] else 'off'}")
+            f"mode={'ACTIVE' if self.active else 'PASSIVE'}")
 
     # -- clock -------------------------------------------------------------
 
@@ -362,14 +352,6 @@ class AckermannAdaptiveController(Node):
             self._stalled_flag = stalled_now
             self.pub_stalled.publish(Bool(data=stalled_now))
 
-        if out.drive_fault and not self._warned_drive_fault:
-            self.get_logger().error(
-                f'THROTTLE FAULT from calibration: {out.drive_fault}; '
-                'actuators held at zero (check wiring; ~/reset or '
-                '~/calibrate to try again)')
-            self._warned_drive_fault = True
-        elif not out.drive_fault:
-            self._warned_drive_fault = False
 
         if self._flight is not None:
             c = self.core
@@ -431,7 +413,7 @@ class AckermannAdaptiveController(Node):
             self.out_steer = self.out_drive = 0.0
             return
         self._deadman_tripped = False
-        if self.core.phase != CAL and not self._cmd_fresh():
+        if not self._cmd_fresh():
             if not self._cmd_timed_out and self.last_cmd_t is not None \
                     and (self.cmd_v != 0.0 or self.cmd_w != 0.0):
                 # a command stream that died MID-MOTION (its last message
@@ -467,26 +449,6 @@ class AckermannAdaptiveController(Node):
         self.get_logger().info(f'mode -> {resp.message}')
         return resp
 
-    def srv_calibrate(self, _req, resp):
-        if not self.active:
-            resp.success = False
-            resp.message = 'must be ACTIVE to calibrate'
-            return resp
-        if self.core.phase != RUN:
-            # SENSE has not measured the noise floor yet (or CAL is already
-            # running); calibrating now would size every gate from zeros.
-            resp.success = False
-            resp.message = f'phase is {self.core.phase}; wait for RUN'
-            return resp
-        # One-shot on purpose: this must NOT set policy.enable_calibration,
-        # which would silently re-enter CAL (and self-drive the wiggle) after
-        # every later ~/reset once armed.
-        self.core.start_cal()
-        resp.success = True
-        resp.message = 'calibration started; keep the area clear'
-        self.get_logger().warn(resp.message)
-        return resp
-
     def srv_reset(self, _req, resp):
         self.core.reset()
         self.health = OdomHealth(self.health.max_age, self.health.odom_frame, self.health.base_frame)
@@ -497,9 +459,7 @@ class AckermannAdaptiveController(Node):
         self.active = False
         self._zero_burst()
         resp.success = True
-        resp.message = ('learner reset; mode PASSIVE; e-stop cleared '
-                        '(no automatic calibration: the robot learns from '
-                        'the goals it is given, or ~/calibrate on request)')
+        resp.message = 'learner reset; mode PASSIVE; e-stop cleared'
         self.get_logger().info(resp.message)
         return resp
 
@@ -583,9 +543,6 @@ class AckermannAdaptiveController(Node):
             status.level = DiagnosticStatus.ERROR
             status.message = ('odometry implausible - propulsion stopped, '
                               'learning suspended')
-        elif self.core.drive_fault:
-            status.level = DiagnosticStatus.ERROR
-            status.message = f'throttle fault: {self.core.drive_fault}'
         elif self.core.steering_fault:
             status.level = DiagnosticStatus.ERROR
             status.message = 'steering gain collapsed - check the servo'
@@ -716,11 +673,6 @@ class AckermannAdaptiveController(Node):
             # declared prior's
             'steer_sign': ('assumed +' if self.core.steer_sign is None
                            else f'established {self.core.steer_sign:+.0f}'),
-            'throttle': self.core.drive_fault or 'ok',
-            'calibration': (f'stage {self.core._cal_stage}'
-                            if self.core.phase == CAL
-                            else 'done' if self.core.dither > 0.0
-                            else 'not run (on request: ~/calibrate)'),
             'model_plausible': str(self.core.plausible()),
             'authority': f'{100.0 * self.core.authority():.0f}%',
             'radius_pushed_to_nav2':

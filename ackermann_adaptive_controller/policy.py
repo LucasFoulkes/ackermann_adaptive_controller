@@ -28,19 +28,6 @@ class Policy:
 
     # Phase timing.
     t_sense: float = 2.0
-    # CAL is staged, each stage exiting on its own evidence (AdaptiveCore
-    # _cal): signs (the steering-sign witness locks), gains (the lateral
-    # fit is ready to be inverted), then a brake and one bounded reverse
-    # pulse so the Coulomb term b3 and the bias b1 are separable at all
-    # (one-sided data cannot split them) and the reverse cells and dead
-    # band get their first samples. t_cal is the TIMEOUT per stage, the
-    # 7 s the whole one-shot wiggle used to run for; cal_reverse the
-    # length of the reverse pulse (about a metre on this robot).
-    t_cal: float = 7.0
-    cal_reverse: float = 2.0
-    cal_steer: float = 0.30
-    cal_drive: float = 0.42
-    enable_calibration: bool = False
 
     # Enable staged throttle-model validation; robot bringup opts in.
     validate_lon: bool = False
@@ -231,8 +218,6 @@ class Policy:
     # Explicit bounded start effort, independent of the PI trim budget.
     # Zero retains the legacy floor + iv_max ceiling for existing profiles.
     launch_effort_limit: float = 0.0
-    # Only sized (and therefore only active) after the CAL wiggle has run.
-    enable_dither: bool = True
 
     # Stall / blocked detection.
     # "Is motion being asked for at all", not "is a lot of motion asked for":

@@ -82,7 +82,7 @@ def test_normal_driving_collects_candidates_without_calibration():
     c=AdaptiveCore(Policy(validate_lon=True));p=Plant()
     t=settle_sense(c,p)
     _,t=drive(c,p,lambda s: (.3+.12*math.sin(s*.5),.05*math.sin(s*.3)),60,t0=t)
-    assert c.phase=='RUN' and not c.policy.enable_calibration
+    assert c.phase=='RUN'
     assert max(r.count for r in c.lon_bank.bank)>c.policy.ready_lon_samples
     assert c.gain_probe.eq(1.) is not None
     assert abs(p.v)<.8 and c.odom_ok
@@ -96,7 +96,7 @@ def test_ordinary_bidirectional_driving_can_earn_a_model():
              (.35+.12*math.sin(s*.65)),.06*math.sin(s*.3)),240,t0=t)
     assert c.lon_bank.promotions>=1 and c.ready_lon
     assert c.rls_lon.theta[0] == pytest.approx(p.b0,rel=.25)
-    assert c.lon_plausible() and c.odom_ok and not c.policy.enable_calibration
+    assert c.lon_plausible() and c.odom_ok
     saved=c.state();assert saved['lon_validated']
     again=AdaptiveCore(Policy(validate_lon=True));assert again.load_state(saved)
     assert again.rls_lon.theta==c.rls_lon.theta
