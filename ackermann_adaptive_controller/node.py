@@ -234,7 +234,7 @@ class AckermannAdaptiveController(Node):
                    drive=out.drive, qs=c.qs, qd=c.qd, iv=c.iv, iw=c.iw,
                    b0=m.b0, b1=m.b1, b2=m.b2, b3=m.b3,
                    rolling=float(c.rolling), stalled=float(out.stalled),
-                   learning=float(out.learning))
+                   learning=float(out.learning), overspeed=float(bool(c._overspeed_dir)))
         msg = Float64MultiArray(data=[float(v) for v in row.values()])
         msg.layout.dim = [MultiArrayDimension(label=','.join(row), size=len(row),
                                               stride=len(row))]
@@ -398,7 +398,10 @@ class AckermannAdaptiveController(Node):
             'grade': f'{GRAVITY * c.grade:+.3f} m/s^2',
             'steering_model': (f'fwd L{m.a0l:.2f} R{m.a0r:.2f} rev L{m.a0l_rev:.2f} '
                                f'R{m.a0r_rev:.2f} a1={m.a1:+.3f} a2={m.a2:+.2f} n={m.n_lat}'),
-            'throttle_model': f'b0={m.b0:.2f} b1={m.b1:+.3f} b2={m.b2:+.2f} b3={m.b3:+.3f} n={m.n_lon}',
+            'throttle_model': (f'b0={m.b0:.2f} b1={m.b1:+.3f} b2={m.b2:+.2f} b3={m.b3:+.3f} n={m.n_lon} '
+                               f'fwd={c.n_dir[1.0]} rev={c.n_dir[-1.0]}'
+                               + (' (reverse mirrored)' if c._mirrored(-1.0) else '')),
+            'overspeed_trips': str(c.n_overspeed),
             'ready': f'lat={c.ready_lat} lon={c.lon_trusted}',
             'delays': f'lat={c.lat_delay:.2f}s lon={c.lon_delay:.2f}s',
             'min_turning_radius': f'{c.envelope.min_turning_radius(m):.3f}',

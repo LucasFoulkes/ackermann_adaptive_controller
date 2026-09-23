@@ -59,7 +59,7 @@ def test_sense_measures_noise_at_rest_and_restarts_if_moving():
 
 def test_learns_the_throttle_from_the_prior_and_tracks_both_ways():
     core, plant, t = trained()
-    b0, b1, b2, b3 = core.lon.theta
+    b0, b1, b2, b3 = core.lon_b
     assert core.lon_trusted
     assert b0 == pytest.approx(plant.b0, rel=0.2)
     assert b3 == pytest.approx(-plant.kinetic, rel=0.2)

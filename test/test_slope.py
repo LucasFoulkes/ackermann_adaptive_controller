@@ -45,14 +45,14 @@ def test_holds_speed_over_a_ramp_without_learning_the_hill(deg):
     """Without gravity compensation the 8 deg climb stalls at its foot and
     the descent runs away past 1.2 m/s."""
     core, plant, t = trained()
-    before, band = list(core.lon.theta), core.deadband.raw(1.0)
+    before, band = list(core.lon_b), core.deadband.raw(1.0)
     plant.deg = deg
     on_grade, settled, t = on_ramp(core, plant, t, 0.35, plant.x + 1.0)
     assert len(settled) > 10                                # made it over
     assert 0.1 < min(on_grade) and max(on_grade) < 0.8
     assert mean(settled) == pytest.approx(0.35, abs=0.05)
     assert core.n_glitch_holds == 0 and core.n_implausible == 0
-    b0, b1, _, b3 = core.lon.theta                          # the hill is not a bias,
+    b0, b1, _, b3 = core.lon_b                          # the hill is not a bias,
     assert abs(b1) < 0.03                                   # friction or gain change
     assert closer(b3, before[3], -plant.kinetic, 0.05)
     assert closer(b0, before[0], plant.b0, 0.2)

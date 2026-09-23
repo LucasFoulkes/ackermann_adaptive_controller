@@ -11,6 +11,7 @@ a model that does not describe the robot.
 
 import math
 import random
+from collections import deque
 
 
 class Plant:
@@ -24,6 +25,7 @@ class Plant:
         self.qs = self.qd = 0.0
         self.x = self.y = self.z = self.psi = self.v = 0.0
         self.theta = 0.0      # road pitch along the heading, nose-up positive
+        self.t = 0.0
         self.accel = 0.0      # along-track acceleration of the last step
         self.rng = random.Random(seed)
         self.pose_noise = pose_noise
@@ -36,6 +38,8 @@ class Plant:
     ramp = None       # callable x -> dh/dx: a road that climbs along world x
     pitch_noise = 0.0 # attitude noise on the reported pitch, radians
     pitch_bias = 0.0  # visual-odometry pitch drift, radians
+    rev_drive_scale = 1.0  # throttle gain multiplier for qd < 0 (an ESC's reverse)
+    odom_latency = 0.0  # s the reported pose lags the vehicle (VO pipeline)
     G = 9.81
 
     def step(self, us, ud, dt):
@@ -55,6 +59,8 @@ class Plant:
         # the command range produces nothing, the rest is linear from zero.
         qd_eff = math.copysign(max(abs(self.qd) - self.deadband, 0.0),
                                self.qd)
+        if qd_eff < 0.0:
+            qd_eff *= self.rev_drive_scale
         # Road grade along the heading: gravity decelerates a climb.
         self.theta = (math.atan(self.ramp(self.x) * math.cos(self.psi))
                       if self.ramp else 0.0)
@@ -79,22 +85,37 @@ class Plant:
         self.x += ground * math.cos(self.psi)
         self.y += ground * math.sin(self.psi)
         self.z += self.v * math.sin(self.theta) * dt
+        self.t += dt
+
+    def _reported(self):
+        """(x, y, z, psi, pitch) as odometry reports it now: odom_latency old."""
+        now = (self.x, self.y, self.z, self.psi, self.theta)
+        if self.odom_latency:
+            hist = self.__dict__.setdefault('_hist', deque())
+            hist.append((self.t, now))
+            while len(hist) > 1 and hist[1][0] <= self.t - self.odom_latency + 1e-9:
+                hist.popleft()
+            now = hist[0][1]
+        self._seen = now
+        return now
 
     def observe3(self):
         """(x, y, z, yaw, body-forward unit vector), noisy."""
         x, y, psi = self.observe()
-        th = self.theta + self.pitch_bias + (self.rng.gauss(0.0, self.pitch_noise)
-                                             if self.pitch_noise else 0.0)
+        z = self._seen[2]
+        th = self._seen[4] + self.pitch_bias + (self.rng.gauss(0.0, self.pitch_noise)
+                                                if self.pitch_noise else 0.0)
         fwd = (math.cos(th) * math.cos(psi), math.cos(th) * math.sin(psi),
                math.sin(th))
-        return x, y, self.z, psi, fwd
+        return x, y, z, psi, fwd
 
     def observe(self):
         """Pose as the odometry source would report it: noisy, no twist."""
         n = self.pose_noise
-        return (self.x + self.rng.gauss(0.0, n),
-                self.y + self.rng.gauss(0.0, n),
-                self.psi + self.rng.gauss(0.0, n))
+        x, y, _, psi, _ = self._reported()
+        return (x + self.rng.gauss(0.0, n),
+                y + self.rng.gauss(0.0, n),
+                psi + self.rng.gauss(0.0, n))
 
 
 class RobotPlant(Plant):

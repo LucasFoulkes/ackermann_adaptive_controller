@@ -64,9 +64,13 @@ controller's (it also sizes the controller's launch steering wait).
   lock, per direction and side, accepted only from three separate turns that
   agree with the published model (ratio 0.75-1.25) and with each other.
 - Throttle: vdot - g_along = b0 * wire + b1 + b2 * v|v| + b3 * sgn(v), by RLS on
-  the wire one `lon_delay` ago put through the same filter as vdot. It is fed
-  forward once it has seen enough varied driving, is physically a car, and has
-  seen the direction being driven; until then PI trim carries the cruise.
+  the wire one `lon_delay` ago put through the same filter as vdot, with one
+  offset per travel direction (b1 + b3 forward, b1 - b3 reverse): driving one
+  way pins only that way's offset. A direction with under 40 settled samples
+  of its own is fed forward as the mirror image of the other (friction is
+  symmetric), capped at its derated breakaway. It is fed forward once it has
+  seen enough varied driving, is physically a car, and has seen the direction
+  being driven; until then PI trim carries the cruise.
 - Starts: the wire that broke the car free (slow starts measure it, fast
   starts bound it) sets the launch floor; the last few starts follow the
   current surface. The lunge after breakaway and the time to get moving are the
@@ -85,6 +89,10 @@ leg. From rest the throttle waits until the steering has turned. A car stuck at
 full launch effort is "blocked": output stops, then retries. A physically
 impossible odometry jump holds the last cruise effort; one second of them stops
 propulsion until the stream is sane again. An odometry gap stops output.
+Measured speed over 1.3 x the request + 0.25 x `v_op` in the requested
+direction takes propulsion off (a braking wire stays) until it is back under,
+whatever the model says; trips are counted in `/diagnostics`
+(`overspeed_trips`) and flagged in `~/debug` (`overspeed`).
 
 ## Profile
 
@@ -92,7 +100,9 @@ propulsion until the stream is sane again. An odometry gap stops output.
 every `save_period` s and at shutdown, never while the steering model is
 implausible (a dead servo must not become permanent). It is written in the
 version-4 layout, so the previous controller can still load it after a
-rollback. Files from versions 1-4 load: old layouts are expanded, unvalidated
+rollback. `n_lon_dir` counts the throttle evidence per direction; files
+without it are treated as learned going forward (their reverse is mirrored),
+and b1/b3 are saved as fed forward. Files from versions 1-4 load: old layouts are expanded, unvalidated
 envelope evidence is dropped, and a version-4 throttle training fit is adopted
 if it matches that file's measured cruise wire.
 

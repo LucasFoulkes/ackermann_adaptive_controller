@@ -24,8 +24,10 @@ def test_the_robots_saved_profile_loads_with_its_learning_intact():
     assert core.ready_lat and core.steer_sign == 1.0 and core.lat_delay == 0.45
     # the version-4 training fit is adopted, scaled to the old loop gain
     cand = d['lon_candidate']['theta']
-    assert core.lon.theta[0] == pytest.approx(4.0)
-    assert [x / core.lon.theta[0] for x in core.lon.theta] == pytest.approx([x / cand[0] for x in cand])
+    b = core.lon_b
+    assert b[0] == pytest.approx(4.0)
+    assert [x / b[0] for x in b] == pytest.approx([x / cand[0] for x in cand])
+    assert not core._mirrored(-1.0)                          # its reverse wire was measured
     assert core.lon_trusted and core.lon_delay == 0.45
     # ... and it predicts the cruise wire the old controller measured and drove on
     assert core._cruise_wire(1.0, core.v_op) == pytest.approx(0.245, abs=0.03)
@@ -44,6 +46,13 @@ def test_navigation_starts_from_the_same_radius_as_before_the_rewrite():
     assert limits['planner_radius'] == pytest.approx(1.2942385143, rel=1e-6)
 
 
+def same_state(a, b):
+    """Equal, but b1/b3 only to rounding: they are stored per direction."""
+    a, b = dict(a), dict(b)
+    assert a.pop('longitudinal') == pytest.approx(b.pop('longitudinal'), rel=1e-12, abs=1e-15)
+    return a == b
+
+
 def test_a_saved_profile_round_trips():
     core, _, _ = trained()
     core.lunge.add(0.4)
@@ -51,14 +60,14 @@ def test_a_saved_profile_round_trips():
     saved = core.state()
     again = AdaptiveCore()
     assert again.load_state(yaml.safe_load(yaml.safe_dump(saved)))
-    assert again.state() == saved
+    assert same_state(again.state(), saved)
     assert again.lon_trusted
     # and the real file survives a load -> save -> load cycle unchanged
     first = AdaptiveCore()
     first.load_state(robot_profile())
     second = AdaptiveCore()
     assert second.load_state(first.state())
-    assert second.state() == first.state()
+    assert same_state(second.state(), first.state())
 
 
 @pytest.mark.parametrize('damage', [

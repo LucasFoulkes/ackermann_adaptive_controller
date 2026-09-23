@@ -76,6 +76,8 @@ READY_LON_V_SPAN_FRAC = 0.45
 READY_LAT_SAMPLES = 60
 READY_LAT_QS_SPAN = 0.40
 LEARN_OVERSPEED_RATIO = 1.5   # faster samples are lunges, not the regime
+LON_DIR_EVIDENCE = 40    # settled samples a travel direction needs before its own
+                         # throttle offset is fed forward (else the mirror image)
 SIGN_EVIDENCE = 20       # substantial-steering samples before the servo sign locks
 SIGN_AGREEMENT = 0.5     # net agreement required (3:1)
 PROMOTE_SAMPLES = 24     # later samples a steering candidate is scored on
@@ -100,6 +102,8 @@ BLOCKED_AFTER = 1.0      # s at full launch effort, still stuck: an obstacle
 BLOCKED_RELEASE = 1.5    # s of zero output before retrying
 BLOCKED_RETRIES = 3      # failed retries before the long hold
 BLOCKED_HOLD = 5.0
+OVERSPEED_RATIO = 1.3    # measured speed over this x request (plus the margin)
+OVERSPEED_MARGIN_FRAC = 0.25  # x v_op: takes propulsion off until back under
 
 # -- odometry plausibility ----------------------------------------------------
 ODOM_GLITCH_MARGIN = 2.0  # x the learned full-throttle acceleration / envelope yaw
