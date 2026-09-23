@@ -16,6 +16,7 @@ from .telemetry import BackgroundIO, save_model
 from .nav2_capability import TurningCapability, SurfaceCapability
 from .input_health import OdomHealth
 from .delivery import DeliveryHistory
+from .motion import forward_axis
 from ackermann_interfaces.msg import ActuatorState
 
 import rclpy
@@ -350,9 +351,11 @@ class AckermannAdaptiveController(Node):
         if self.use_odom_twist:
             tw = msg.twist.twist
             v_meas, psidot_meas = tw.linear.x, tw.angular.z
+        q = pose.orientation
         out = self.core.step(
             t, pose.position.x, pose.position.y, psi, cmd_v, cmd_w,
-            applied=applied, v_meas=v_meas, psidot_meas=psidot_meas, passive=not self.active)
+            applied=applied, v_meas=v_meas, psidot_meas=psidot_meas, passive=not self.active,
+            z=pose.position.z, fwd=forward_axis(q.x, q.y, q.z, q.w))
         self.out_steer, self.out_drive = out.steer, out.drive
         stalled_now = bool(out.stalled or self.core.blocked)
         if stalled_now != self._stalled_flag:

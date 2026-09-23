@@ -26,6 +26,9 @@ from .response import Model, CurvatureEnvelope, DeadBand, GainProbe, _Window
 from .scoring import DriveScore
 from .driving import DrivingControl
 
+GRAVITY = 9.81
+# Grade (sin of pitch) above which starts are not surface evidence.
+SLOPE_SKIP = 0.035
 SENSE = 'SENSE'
 CAL = 'CAL'
 RUN = 'RUN'
@@ -80,6 +83,7 @@ class AdaptiveCore(DrivingControl):
         self._v_prev_t = 0.0     # stamp of the sample v_prev came from
         self.vdot = 0.0
         self.psidot = 0.0
+        self.grade = 0.0         # sin(nose-down pitch), filtered
 
         # Sensor character, measured in SENSE.
         self._v_samples = []
@@ -579,11 +583,12 @@ class AdaptiveCore(DrivingControl):
     # -- the step ----------------------------------------------------------
 
     def step(self, t, x, y, psi, cmd_v, cmd_w, applied=None,
-             v_meas=None, psidot_meas=None, passive=None):
+             v_meas=None, psidot_meas=None, passive=None, z=0.0, fwd=None):
         """One odometry sample in, one actuator command out (see _step).
         Every path through it -- held, zeroed, published -- is scored."""
         out = self._step(t, x, y, psi, cmd_v, cmd_w, applied=applied,
-                         v_meas=v_meas, psidot_meas=psidot_meas, passive=passive)
+                         v_meas=v_meas, psidot_meas=psidot_meas, passive=passive,
+                         z=z, fwd=fwd)
         if self.phase == RUN:
             self.score.observe(
                 t, cmd_v, out.v, out.stalled, self.stall_cmd_min,
@@ -596,7 +601,7 @@ class AdaptiveCore(DrivingControl):
         return out
 
     def _step(self, t, x, y, psi, cmd_v, cmd_w, applied=None,
-             v_meas=None, psidot_meas=None, passive=None):
+             v_meas=None, psidot_meas=None, passive=None, z=0.0, fwd=None):
         """Advance one odometry sample. Returns an :class:`Output`.
 
         ``t`` is seconds from the odometry stamp; the whole loop is driven by
@@ -622,8 +627,12 @@ class AdaptiveCore(DrivingControl):
         the PASSIVE case, where the joystick is driving. Learning from your own
         unpublished outputs while someone else steers teaches the model the
         opposite of the truth, so the caller must pass the real commands.
+
+        ``z`` and ``fwd`` (body +x as a unit vector in the odometry frame)
+        make the speed a 3D along-track speed and give the grade: gravity
+        pushes the car forward by G * -fwd[2].
         """
-        if not finite(t, x, y, psi):
+        if not finite(t, x, y, psi, z) or (fwd is not None and not finite(*fwd)):
             return self._safe_output()
         if not finite(cmd_v, cmd_w):
             cmd_v = cmd_w = 0.0
@@ -631,10 +640,16 @@ class AdaptiveCore(DrivingControl):
         if passive or abs(cmd_v) <= self.stall_cmd_min or cmd_v * self._cmd_dir < 0.0:
             self._leg_rolled = False
 
-        step = self.twist.update(t, x, y, psi)
+        step = self.twist.update(t, x, y, psi, z, fwd)
         if step is None:
             return self._safe_output()
         dt, v, psidot_raw = step
+        # Grade: sin of the nose-down pitch, lightly low-passed (visual
+        # odometry attitude is noisy). Gravity is removed from every
+        # measured acceleration and fed forward into the throttle, so a
+        # hill is never learned as friction, bias or a glitch.
+        if fwd is not None:
+            self.grade += self.alpha * (-fwd[2] - self.grade)
         if v_meas is not None and psidot_meas is not None \
                 and finite(v_meas, psidot_meas):
             v, psidot_raw = float(v_meas), float(psidot_meas)
@@ -682,6 +697,7 @@ class AdaptiveCore(DrivingControl):
             # the old 0.3 s trip had hidden (08-29 bench, 2 m/s cruise).
             since = max(t - self._v_prev_t, dt)
             up_lim = self._speed_up_limit(since, v)
+            g_dv = GRAVITY * self.grade * since
             # A sign REVERSAL within one sample is a speed-up from zero in
             # the new direction, not a slow-down: judged as the whole new
             # speed. Without this a +0.26 -> -0.32 m/s reading on a car
@@ -689,8 +705,8 @@ class AdaptiveCore(DrivingControl):
             # is free"), the reversing rule then zeroed the feedforward,
             # and every held tick after it held zero (09-02 bench).
             gained = (abs(v) - abs(self.v_prev)
-                      if sgn(v) == sgn(self.v_prev) else abs(v))
-            if abs(v - self.v_prev) > a_lim * since or abs(psidot_raw) > w_lim \
+                      if sgn(v) == sgn(self.v_prev) else abs(v)) - g_dv * sgn(v)
+            if abs(v - self.v_prev - g_dv) > a_lim * since or abs(psidot_raw) > w_lim \
                     or (up_lim is not None and gained > up_lim):
                 self._sane_run = 0
                 if self._glitch_run == 0:
@@ -744,7 +760,9 @@ class AdaptiveCore(DrivingControl):
 
         # ---------- virtual sensors ---------------------------------------
         # Fixed bandwidth in SECONDS, so the smoothing is the same at any rate.
-        vdot_raw = (v - self.v_prev) / max(t - self._v_prev_t, dt)
+        # Propulsive acceleration: gravity along the track removed.
+        vdot_raw = ((v - self.v_prev) / max(t - self._v_prev_t, dt)
+                    - GRAVITY * self.grade)
         self.vdot += self.alpha * (vdot_raw - self.vdot)
         self.psidot += self.alpha * (psidot_raw - self.psidot)
         self.v_prev = v
@@ -762,7 +780,8 @@ class AdaptiveCore(DrivingControl):
         if self._lunge_until is not None:
             self._lunge_peak = max(self._lunge_peak, abs(self.v_fast))
             if self.now >= self._lunge_until:
-                self.lunge.add(self._lunge_peak)
+                if abs(self.grade) < SLOPE_SKIP:     # a hill is not the surface
+                    self.lunge.add(self._lunge_peak)
                 self._lunge_until = None
         if not self.rolling:
             # Two consecutive ticks above the threshold, because a single
@@ -799,7 +818,8 @@ class AdaptiveCore(DrivingControl):
                 # in flight), and how long this start took.
                 self._lunge_until = self.now + self.lon_bank.delay + self.policy.tau_d
                 self._lunge_peak = abs(self.v_fast)
-                if self._stall_since is not None and self.now > self._stall_since:
+                if self._stall_since is not None and self.now > self._stall_since \
+                        and abs(self.grade) < SLOPE_SKIP:
                     self.launch_time.add(self.now - self._stall_since)
                 self._roll_since = self.now
                 self._roll_dir = sgn(self.v_fast)
@@ -840,12 +860,15 @@ class AdaptiveCore(DrivingControl):
                         and t - self._wire_on_since
                         > self.policy.deadband_slow_start)
                 if d is not None and sgn(d[1]) == sgn(v):
+                    # the flat-ground share of the wire: what the gravity
+                    # feedforward added is not friction
+                    flat = abs(d[1]) - sgn(v) * self.gravity_wire()
                     if slow:
-                        self.deadband.observe(sgn(v), abs(d[1]))
+                        self.deadband.observe(sgn(v), flat)
                     else:
                         # a fast start bounds the band from above (see
                         # DeadBand.observe_upper)
-                        self.deadband.observe_upper(sgn(v), abs(d[1]))
+                        self.deadband.observe_upper(sgn(v), flat)
         else:
             if abs(self.v_fast) < 0.3 * self.gate_d:
                 if self._still_since is None:
@@ -1524,6 +1547,8 @@ class AdaptiveCore(DrivingControl):
                 and drive * cmd_v > 0.0 and self.prev_wire * cmd_v > 0.0):
             drive = sgn(cmd_v) * clamp((drive + self.iv) * sgn(cmd_v),
                                        0.0, abs(self.prev_wire))
+        if self._ff_wire is not None:
+            drive = clamp(drive + self.gravity_wire(), -1.0, 1.0)
         self.prev_ud = self.prev_wire = drive
         return Output(steer=self.prev_us, drive=drive,
                       phase=self.phase, v=self.v, psidot=self.psidot,

@@ -6,6 +6,8 @@ processing remain in the core. No ROS or hardware I/O runs here.
 import math
 from .math_utils import finite, clamp, wrap, sgn, sane_gain_cells
 
+GRAVITY = 9.81
+
 RUN = 'RUN'
 CAL = 'CAL'
 
@@ -47,6 +49,12 @@ class DrivingControl:
         if lon_ok:
             return clamp(b0, 0.5 * ref, 2.0 * ref)
         return ref
+
+    def gravity_wire(self):
+        """Wire that cancels gravity along the track (uphill positive),
+        through the same guarded gain the feedback uses."""
+        b0 = self._lon_divisor(self.model.b0, self.ready_lon and self.lon_plausible())
+        return clamp(-GRAVITY * self.grade / b0, -1.0, 1.0)
 
     def _static_wire_cap(self, s_dir):
         """The wire that HOLDS a speed cannot exceed the wire that
@@ -118,7 +126,7 @@ class DrivingControl:
         brake_time = max(dt, self.lon_bank.delay + self.policy.tau_d)
         brake = (0.0 if abs(v) <= stop_speed else
                  clamp(-v / (divisor * brake_time), -1.0, 1.0))
-        return self.prev_us, brake
+        return self.prev_us, clamp(brake + self.gravity_wire(), -1.0, 1.0)
 
     def _run(self, v, cmd_v, cmd_w, dt):
         """Invert the learned model and add integral trim."""
@@ -473,6 +481,9 @@ class DrivingControl:
                 # tail -- at half the gate it still landed 0.25 wire on a
                 # car rolling the other way at 0.14 m/s).
                 ud += ff
+        # Gravity feedforward: always, whatever the direction of travel.
+        gff = self.gravity_wire()
+        ud += gff
         if p.enable_dither and self.dither > 0.0:
             ud += self.dither * math.sin(2.0 * math.pi * 0.7 * self.now)
         raw = ud + self.iv
@@ -494,13 +505,13 @@ class DrivingControl:
                             and abs(us - self.qs) > self.steer_wait_tol)
         if self._steer_wait:
             self.iv = 0.0
-            return us, 0.0
+            return us, gff
         if direction and self.rolling and self.now < self._post_latch_until \
                 and err * direction > 0.0:
             # post-breakaway: hold near the launch wire for one delay
             raw_band = self.deadband.raw(direction)
             base = raw_band if raw_band is not None else p.launch_floor
-            self._cap = min(1.0, base + p.launch_cap_margin)
+            self._cap = min(1.0, base + p.launch_cap_margin + max(0.0, gff * direction))
             self._floor_dir = direction
         if direction and not self.rolling and err * direction > 0.0:
             # Not rolling yet, motion is wanted AND the PI agrees it should
@@ -592,10 +603,14 @@ class DrivingControl:
                 # and a navigation stuck window sized from launch time.
                 floor = min(ceiling, floor + p.launch_cap_rate * stuck)
                 self._floor_pinned = floor >= ceiling - 1e-9
-                ud = direction * max(ud * direction, floor)
-                self._floor, self._floor_dir = floor, direction
-                self._cap = min(p.launch_effort_limit or 1.0,
-                                floor + p.launch_cap_margin)
+                # The floor is flat-ground breakaway; gravity rides on top.
+                uphill = gff * direction
+                floor_eff = floor + uphill
+                ud = direction * max(ud * direction, floor_eff)
+                self._floor, self._floor_dir = max(floor_eff, 0.0), direction
+                self._cap = min(1.0, min(p.launch_effort_limit or 1.0,
+                                         floor + p.launch_cap_margin)
+                                + max(0.0, uphill))
 
         # A zero speed command means stop, not "servo to zero speed".
         if cmd_v == 0.0 and cmd_w == 0.0:

@@ -22,7 +22,8 @@ class Plant:
         self.b0, self.b1, self.b2 = b
         self.tau_s, self.tau_d = tau_s, tau_d
         self.qs = self.qd = 0.0
-        self.x = self.y = self.psi = self.v = 0.0
+        self.x = self.y = self.z = self.psi = self.v = 0.0
+        self.theta = 0.0      # road pitch along the heading, nose-up positive
         self.rng = random.Random(seed)
         self.pose_noise = pose_noise
 
@@ -31,6 +32,9 @@ class Plant:
     deadband = 0.0    # dead zone OFFSET: torque ~ (|qd| - deadband), 0 below
     a0_right = None   # steering gain for qs < 0; None means symmetric (a0)
     rev_gain_scale = 1.0  # steering gain multiplier while v < 0 (caster)
+    ramp = None       # callable x -> dh/dx: a road that climbs along world x
+    pitch_noise = 0.0 # attitude noise on the reported pitch, radians
+    G = 9.81
 
     def step(self, us, ud, dt):
         if self.delay > 0.0:
@@ -49,7 +53,11 @@ class Plant:
         # the command range produces nothing, the rest is linear from zero.
         qd_eff = math.copysign(max(abs(self.qd) - self.deadband, 0.0),
                                self.qd)
-        vdot = self.b0 * qd_eff + self.b1 + self.b2 * self.v * abs(self.v)
+        # Road grade along the heading: gravity decelerates a climb.
+        self.theta = (math.atan(self.ramp(self.x) * math.cos(self.psi))
+                      if self.ramp else 0.0)
+        vdot = self.b0 * qd_eff + self.b1 + self.b2 * self.v * abs(self.v) \
+            - self.G * math.sin(self.theta)
         if self.v != 0.0 and self.kinetic:
             vdot -= math.copysign(self.kinetic, self.v)
         v_new = self.v + vdot * dt
@@ -64,8 +72,19 @@ class Plant:
         kappa = a_gain * self.qs + self.a1 + self.a2 * self.qs * self.v ** 2
         psidot = self.v * kappa
         self.psi += psidot * dt
-        self.x += self.v * math.cos(self.psi) * dt
-        self.y += self.v * math.sin(self.psi) * dt
+        ground = self.v * math.cos(self.theta) * dt
+        self.x += ground * math.cos(self.psi)
+        self.y += ground * math.sin(self.psi)
+        self.z += self.v * math.sin(self.theta) * dt
+
+    def observe3(self):
+        """(x, y, z, yaw, body-forward unit vector), noisy."""
+        x, y, psi = self.observe()
+        th = self.theta + self.rng.gauss(0.0, self.pitch_noise) \
+            if self.pitch_noise else self.theta
+        fwd = (math.cos(th) * math.cos(psi), math.cos(th) * math.sin(psi),
+               math.sin(th))
+        return x, y, self.z, psi, fwd
 
     def observe(self):
         """Pose as the odometry source would report it: noisy, no twist."""
@@ -93,8 +112,8 @@ def drive(core, plant, cmd, seconds, t0=0.0, dt=0.1, substeps=5):
     n = int(seconds / dt)
     for _ in range(n):
         cv, cw = cmd(t - t0)
-        x, y, psi = plant.observe()
-        out = core.step(t, x, y, psi, cv, cw)
+        x, y, z, psi, fwd = plant.observe3()
+        out = core.step(t, x, y, psi, cv, cw, z=z, fwd=fwd)
         # The Pico holds the command between odometry samples.
         for _ in range(substeps):
             plant.step(out.steer, out.drive, dt / substeps)
