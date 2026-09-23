@@ -28,7 +28,7 @@ from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from geometry_msgs.msg import Twist, TwistStamped
 from nav_msgs.msg import Odometry
-from std_msgs.msg import Bool, Float32, Float64MultiArray, MultiArrayDimension
+from std_msgs.msg import Float32, Float64MultiArray, MultiArrayDimension
 
 from std_srvs.srv import SetBool, Trigger
 
@@ -134,9 +134,6 @@ class AckermannAdaptiveController(Node):
         latched = QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL,
                              history=HistoryPolicy.KEEP_LAST, depth=1)
-        self.pub_stalled = self.create_publisher(Bool, '~/stalled', latched)
-        self.pub_stalled.publish(Bool(data=False))
-        self._stalled_flag = False
         self.pub_capability = self.create_publisher(VehicleCapability, '~/capability', latched)
         self._capability = None
 
@@ -215,10 +212,6 @@ class AckermannAdaptiveController(Node):
             v_meas=v_meas, psidot_meas=psidot_meas, passive=not self.active,
             z=pose.position.z, fwd=forward_axis(q.x, q.y, q.z, q.w))
         self.out_steer, self.out_drive = out.steer, out.drive
-        stalled_now = bool(out.stalled or self.core.blocked)
-        if stalled_now != self._stalled_flag:
-            self._stalled_flag = stalled_now
-            self.pub_stalled.publish(Bool(data=stalled_now))
         self._publish_debug(t, cmd_v, cmd_w, out)
         self.publish_capability(only_if_changed=True)
         fault = self.core.steering_fault

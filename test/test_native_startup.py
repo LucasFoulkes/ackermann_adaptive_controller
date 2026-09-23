@@ -21,10 +21,11 @@ def node(tmp_path, monkeypatch):
 
 
 def test_native_startup(node):
-    assert not node.active and node.pub_stalled is not None
+    assert not node.active
     assert node.core.policy.launch_effort_limit == 0.85
     assert not node.has_parameter('accel_topic') and not node.has_parameter('planner_server')
     assert not node.has_parameter('validate_lon')
+    assert not node.has_parameter('estop_button')
 
 
 def test_delivery_loss_stops_actuation_and_learning(node):

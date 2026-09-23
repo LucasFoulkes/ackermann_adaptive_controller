@@ -7,7 +7,7 @@ and the model takes over as ordinary driving provides evidence.
 
 ## Nodes
 
-- `ackermann_adaptive_controller`: turns velocity commands into actuator commands and learns the vehicle; `/cmd_vel` + `/odom` + `/actuators/state` → `/actuators/steering/command`, `/actuators/throttle/command`, `~/capability`, `~/debug`, `~/stalled`, `/diagnostics`; keeps its profile in `state_file`.
+- `ackermann_adaptive_controller`: turns velocity commands into actuator commands and learns the vehicle; `/cmd_vel` + `/odom` + `/actuators/state` → `/actuators/steering/command`, `/actuators/throttle/command`, `~/capability`, `~/debug`, `/diagnostics`; keeps its profile in `state_file`.
 - `nav2_capability_bridge`: tells Nav2 what the car can do; `/ackermann_adaptive_controller/capability` → Nav2 parameters (turning radius, creep-speed and stuck-time floors).
 
 ### ackermann_adaptive_controller
@@ -30,7 +30,7 @@ and the model takes over as ordinary driving provides evidence.
   `creep_speed` capped at the operating speed, `launch_time` = learned launch
   plus half the response delay; 0 = unknown); `~/debug`
   (`Float64MultiArray`, one row per odometry tick, field names in
-  `layout.dim[0].label`); `~/stalled` (latched `Bool`); `/diagnostics`.
+  `layout.dim[0].label`); `/diagnostics`.
 - Services: `~/set_active` (`SetBool`), `~/reset` (`Trigger`: forget the model,
   clear faults, go passive). The standalone node starts passive; the robot
   launch sets `start_active: true` (nothing moves without a motion request).
