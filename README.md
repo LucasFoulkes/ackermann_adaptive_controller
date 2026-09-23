@@ -5,33 +5,71 @@ commands for the Pico, and learns the vehicle while it drives. There is no
 calibration routine: a fresh car drives on two priors (`prior_a0`, `prior_b0`)
 and the model takes over as ordinary driving provides evidence.
 
-## Interfaces
+## Nodes
 
-In:
+- `ackermann_adaptive_controller`: turns velocity commands into actuator commands and learns the vehicle; `/cmd_vel` + `/odom` + `/grade` + `/actuators/state` (+ `/joy` e-stop) → `/actuators/steering/command`, `/actuators/throttle/command`, `~/capability`, `~/debug`, `~/stalled`, `/diagnostics`; keeps its profile in `state_file`.
+- `grade_estimator`: works out the road grade; `/odom` + accelerometer (`accel_topic`, TF accel frame → `base_frame`) → `/grade`, `/diagnostics`.
+- `nav2_capability_bridge`: tells Nav2 what the car can do; `/ackermann_adaptive_controller/capability` → Nav2 parameters (turning radius, creep-speed and stuck-time floors).
+
+### ackermann_adaptive_controller
+
 - `odom_topic` (`nav_msgs/Odometry`, `/odom` on the robot): 3D pose in `odom`,
   child `base_link`. Age, frames, orientation and stamp progression are checked.
+  Control runs on each sample, paired with the `/grade` of the same stamp (it
+  waits up to 30 ms for it).
+- `/grade` (`geometry_msgs/Vector3Stamped`): `x` = gravity's acceleration along
+  the track in m/s^2, positive pushes the car forward; the stamp is the
+  odometry stamp it applies to. More than 0.5 s behind the odometry it is
+  unknown: control assumes flat ground, and nothing is learned about the
+  throttle, the breakaway or the surface until it has been back for a
+  settling window.
 - `cmd_vel_topic` (`Twist`, or `TwistStamped` with `use_stamped_cmd_vel`): stale
   (`cmd_vel_timeout`) or non-finite commands stop output.
 - `/actuators/state` (`ackermann_interfaces/ActuatorState`): commands the Pico
   driver wrote to the serial link. These, not the controller's own outputs, are
   what the model learns from. Missing or disconnected delivery stops actuation
   and suspends learning.
-- `accel_topic` (`sensor_msgs/Imu`, default `/camera/camera/accel/sample`; empty
-  disables): accelerometer, used only for the road grade.
-- `/joy` e-stop button (`estop_button`, -1 disables).
+- Out: the two actuator commands (`Float32`, republished at 50 Hz);
+  `~/capability` (`ackermann_interfaces/VehicleCapability`, latched, 1 Hz and
+  on change: worse-side `min_turning_radius`, `turning_confirmed`,
+  `creep_speed` capped at the operating speed, `launch_time` = learned launch
+  plus half the response delay; 0 = unknown); `~/debug`
+  (`Float64MultiArray`, one row per odometry tick, field names in
+  `layout.dim[0].label`); `~/stalled` (latched `Bool`); `/diagnostics`.
+- Services: `~/set_active` (`SetBool`), `~/reset` (`Trigger`: forget the model,
+  clear faults, go passive). The standalone node starts passive; the robot
+  launch sets `start_active: true` (nothing moves without a motion request).
 
-Out:
-- `/actuators/steering/command`, `/actuators/throttle/command` (`Float32`),
-  republished at 50 Hz; control runs on each odometry sample.
-- `~/debug` (`Float64MultiArray`): one row per odometry tick for `ros2 bag`
-  (field names in `layout.dim[0].label`: speeds, grade, outputs, trims, fit).
-- `~/stalled` (latched `Bool`), `~/min_turning_radius` (`Float32`),
-  `/diagnostics`.
-- Nav2 parameters (below).
+### grade_estimator
 
-Services: `~/set_active` (`SetBool`), `~/reset` (`Trigger`: forget the model,
-clear faults, go passive). The standalone node starts passive; the robot launch
-sets `start_active: true` (nothing moves without a motion request).
+g_along = g sin(pitch) (REP-103: positive pitch is nose down, so g_along =
+-g * (body x axis)_z). With the accelerometer live and calibrated it is
+LP(vdot_odom) - LP(f_x) with a 1 s low-pass, plus the odometry attitude's fast
+part; otherwise it is the odometry pitch. The accelerometer's scale (seen
+wrong by 2x for a whole session) is calibrated every session from its norm at
+rest, and refused if that norm is not steady. "At rest" comes from odometry
+alone: speed under 0.02 m/s for 1 s. The node cannot see the throttle, so a
+car straining against stiction counts as at rest too (its norm still reads g;
+vibration is what the steadiness check refuses), and the first second of each
+stop is lost. Parameters: `odom_topic`, `accel_topic` (empty: odometry pitch
+only), `base_frame`.
+
+### nav2_capability_bridge
+
+Pushes the radius, filtered by `radius_filter_alpha` every
+`radius_push_period`, to the follower (`controller_server` /
+`controller_radius_param`) and times `radius_push_margin` to the planner
+(`planner_server` / `planner_radius_param`), when it moved by
+`radius_rel_change` or `radius_abs_change`. Until the envelope is confirmed
+the radius is the model's extrapolation derated to 0.6 of its curvature, i.e.
+larger and conservative; Nav2's YAML has no fixed radius. The robot launch
+seeds Nav2 with the same value via `capability_bootstrap.turning_limits`.
+With `publish_surface_limits` it raises `approach_speed_param` /
+`regulated_min_speed_param` to the creep speed and `stuck_allowance_param` to
+two launch times, kept inside 0.8 of `movement_allowance_param`; Nav2's
+configured values, read back once, are floors. Every value is acknowledged,
+retried, and read back every 30 s. `radius_push_margin` must equal the
+controller's (it also sizes the controller's launch steering wait).
 
 ## What it learns
 
@@ -51,14 +89,10 @@ sets `start_active: true` (nothing moves without a motion request).
 - Starts: the wire that broke the car free (slow starts measure it, fast
   starts bound it) sets the launch floor; the last few starts follow the
   current surface. The lunge after breakaway and the time to get moving are the
-  surface capability reported to Nav2.
-- Grade: gravity along the track is fed forward (g_along / b0) and removed from
-  everything learned, so a hill is never learned as bias, friction, a harder
-  surface or an odometry glitch. With the accelerometer live (its scale
-  calibrated from its norm while parked) the grade is LP(vdot) - LP(f_x) with a
-  1 s low-pass plus the odometry attitude's fast part; otherwise it is the
-  odometry pitch. REP-103: positive pitch is nose down, so g_along = g sin(pitch)
-  = -g * (body x axis)_z.
+  surface capability published on `~/capability`.
+- Grade: gravity along the track (`/grade`) is fed forward (g_along / b0) and
+  removed from everything learned, so a hill is never learned as bias,
+  friction, a harder surface or an odometry glitch.
 
 Delays and actuator time constants are fixed (profile or parameters); loop gains
 follow from them.
@@ -70,19 +104,6 @@ leg. From rest the throttle waits until the steering has turned. A car stuck at
 full launch effort is "blocked": output stops, then retries. A physically
 impossible odometry jump holds the last cruise effort; one second of them stops
 propulsion until the stream is sane again. An odometry gap stops output.
-
-## Nav2
-
-`TurningCapability` pushes the learned radius to the follower
-(`controller_radius_param`) and times `radius_push_margin` to the planner
-(`planner_radius_param`). Until the envelope is confirmed this is the model's
-extrapolation derated to 0.6 of its curvature, i.e. a larger, conservative
-radius; Nav2's YAML has no fixed radius. The robot launch seeds Nav2 with the
-same value via `capability_bootstrap.turning_limits`. `SurfaceCapability` raises
-`FollowPath.min_approach_linear_velocity` / `regulated_linear_scaling_min_speed`
-to the learned slowest holdable speed and `progress_checker.stuck_time_allowance`
-to two launch times plus the delay; Nav2's configured values are floors. Every
-value is acknowledged, retried, and read back every 30 s.
 
 ## Profile
 
@@ -96,15 +117,17 @@ if it matches that file's measured cruise wire.
 
 ## Code
 
-- `node.py`: all ROS I/O. `core.py`: sensing, learning, control law, profile.
+- `node.py`, `grade_estimator.py`, `nav2_capability_bridge.py`: the three
+  nodes, all ROS I/O. `core.py`: sensing, learning, control law, profile.
+  `grade.py`: the grade math. `nav2_capability.py`: the Nav2 parameter pushing.
 - `policy.py`: ROS-exposed `Policy` (priors, delays, actuator constants, slew,
   launch limits, radius margin) and the module constants.
 - `identification.py` (RLS), `response.py` (model snapshot, envelope, dead
-  band), `motion.py` (3D pose -> speed, yaw rate), `imu.py` (accelerometer),
-  `input_health.py`, `delivery.py`, `nav2_capability.py`,
-  `capability_bootstrap.py`, `math_utils.py`.
+  band), `motion.py` (3D pose -> speed, yaw rate), `input_health.py`,
+  `delivery.py`, `capability_bootstrap.py`, `math_utils.py`.
 
-Tests (`test/`) drive the core against `plant.py`, a numerical vehicle with
-actuator lag, dead band, static and kinetic friction, grade and an accelerometer;
+Tests (`test/`) drive the core, fed by a `GradeEstimator`, against `plant.py`,
+a numerical vehicle with actuator lag, dead band, static and kinetic friction,
+grade and an accelerometer; `test_grade.py` covers the grade math alone;
 `test_profile.py` loads a copy of the robot's real profile. They are evidence,
 not proof of behaviour on the robot.
