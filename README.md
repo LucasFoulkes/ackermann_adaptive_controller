@@ -18,8 +18,11 @@ delay; it converts requested motion to normalized steering/throttle commands.
 - `~/min_turning_radius`, `~/stop_horizon`: estimates for inspection.
 - `/speed_limit`: periodic confidence-based Nav2 speed limit.
 
-Confirmed turning capability updates Nav2's planner radius (and MPPI's radius
-constraint when selected). Updates are acknowledged and retried. Since
+The learned turning radius updates Nav2's planner radius (times
+`radius_push_margin`) and the follower's radius. Until three consistent turns
+per direction confirm the envelope, the pushed radius is the steering model's
+extrapolation derated by `env_derate` (a larger, conservative radius). Updates
+are acknowledged, retried, and re-verified every 30 s. Since
 2026-09-12 the controller also reports what the current surface allows:
 the slowest speed the car can hold (the median lunge after breakaway) raises
 `FollowPath.min_approach_linear_velocity` and `regulated_linear_scaling_min_speed`,
@@ -69,7 +72,7 @@ ros2 run ackermann_adaptive_controller ackermann_flight_report --help
 - `response.py`: learned response and observed capabilities.
 - `scoring.py`: tracking metrics.
 - `input_health.py`, `delivery.py`: acquisition and serial-delivery contracts.
-- `nav2_capability.py`: confirmed turning-limit updates only.
+- `nav2_capability.py`: turning and surface limits pushed to Nav2.
 - `telemetry.py`, `flight_report.py`: recording and analysis.
 
 Tests use a small numerical vehicle model and isolated ROS initialization.

@@ -83,19 +83,17 @@ def test_lunge_and_launch_time_are_measured_at_breakaway():
 
 
 def pusher(creep=None, launch=None, v_op=0.31):
+    from test_boundaries import FakeParameterClient
     calls = []
-    def call(req):
-        f = Future(); calls.append((req, f)); return f
-    client = NS(service_is_ready=lambda: True, call_async=call)
-    node = NS(create_client=lambda *_: client,
-              get_logger=lambda: NS(info=lambda *_: None, warn=lambda *_: None),
+    node = NS(get_logger=lambda: NS(info=lambda *_: None, warn=lambda *_: None),
               core=NS(creep_speed=lambda: creep, launch_duration=lambda: launch, v_op=v_op,
-                      lon_bank=NS(delay=0.45), policy=NS(tau_d=0.2)))
+                      lon_delay=0.45, policy=NS(tau_d=0.2)))
     cap = SurfaceCapability(node, dict(publish_surface_limits=True, controller_server='/controller',
         approach_speed_param='FollowPath.min_approach_linear_velocity',
         regulated_min_speed_param='FollowPath.regulated_linear_scaling_min_speed',
         stuck_allowance_param='progress_checker.stuck_time_allowance',
-        movement_allowance_param='progress_checker.movement_time_allowance'))
+        movement_allowance_param='progress_checker.movement_time_allowance'),
+        make_client=lambda *_: FakeParameterClient(calls))
     return cap, calls
 
 

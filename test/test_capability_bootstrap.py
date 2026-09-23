@@ -38,7 +38,7 @@ def test_unconfirmed_working_model_updates_nav2_in_both_directions():
         controller_server='/controller',controller_radius_param='radius',
         radius_filter_alpha=1.,radius_rel_change=.1,radius_abs_change=.05))
     sent=[]
-    def send(target,value):
+    def send(target,value,*_):
         sent.append((target,value));cap.confirmed[target]=value;cap.confirmed_at[target]=float('inf')
     cap._send=send
     for r in [1.,2.,.5]:

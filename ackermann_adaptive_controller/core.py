@@ -424,6 +424,10 @@ class AdaptiveCore(DrivingControl):
         return p.odom_glitch_margin * (b0 + b3)
 
     @property
+    def lon_delay(self):
+        return self.lon_bank.delay
+
+    @property
     def rls_lat(self):
         return self.lat_bank.rls
 

@@ -8,6 +8,23 @@ from ackermann_adaptive_controller.delivery import DeliveryHistory
 from ackermann_adaptive_controller.core import AdaptiveCore
 
 
+class FakeParameterClient:
+    """Stands in for rclpy's AsyncParameterClient; records (request, future)."""
+    def __init__(self, calls):
+        self.calls = calls
+
+    def services_are_ready(self):
+        return True
+
+    def get_parameters(self, names):
+        f = Future(); self.calls.append((NS(names=names), f)); return f
+
+    def set_parameters(self, params):
+        f = Future()
+        self.calls.append((NS(parameters=[p.to_parameter_msg() for p in params]), f))
+        return f
+
+
 def odom(stamp=10., frame='odom'):
     return NS(header=NS(stamp=NS(sec=int(stamp),nanosec=int(round((stamp%1)*1e9))),frame_id=frame),
               child_frame_id='base_link',pose=NS(pose=NS(position=NS(x=0.,y=0.,z=0.),orientation=NS(x=0.,y=0.,z=0.,w=1.))))
@@ -46,17 +63,15 @@ def test_input_limits_preserve_requested_curvature():
 def test_failed_radius_set_retries_same_value_then_confirms():
     from ackermann_adaptive_controller.nav2_capability import TurningCapability
     calls=[]
-    def call(req):
-        f=Future();calls.append(f);return f
-    client=NS(service_is_ready=lambda:True,call_async=call)
-    n=NS(create_client=lambda *_:client,get_logger=lambda:NS(info=lambda *_:None,warn=lambda *_:None))
+    n=NS(get_logger=lambda:NS(info=lambda *_:None,warn=lambda *_:None))
     cap=TurningCapability(n,dict(publish_turning_radius=True,planner_server='/planner',planner_radius_param='radius',
-        controller_server='',controller_radius_param='',radius_filter_alpha=.25,radius_rel_change=.1,radius_abs_change=.05))
+        controller_server='',controller_radius_param='',radius_filter_alpha=.25,radius_rel_change=.1,radius_abs_change=.05),
+        make_client=lambda *_:FakeParameterClient(calls))
     target=('/planner','radius')
     cap._send(target,.9);assert target not in cap.confirmed
-    calls[-1].set_result(NS(results=[NS(successful=False,reason='configuring')]))
+    calls[-1][1].set_result(NS(results=[NS(successful=False,reason='configuring')]))
     cap._send(target,.9);assert len(calls)==2
-    calls[-1].set_result(NS(results=[NS(successful=True)]))
+    calls[-1][1].set_result(NS(results=[NS(successful=True)]))
     assert cap.confirmed[target]==.9
 
 
@@ -91,15 +106,13 @@ def test_clock_reset_is_latched_until_explicit_reset():
 def test_radius_poll_reads_without_rebuilding_and_detects_reset():
     from ackermann_adaptive_controller.nav2_capability import TurningCapability
     calls=[]
-    def call(req):
-        f=Future();calls.append((req,f));return f
-    client=NS(service_is_ready=lambda:True,call_async=call)
-    n=NS(create_client=lambda *_:client,get_logger=lambda:NS(info=lambda *_:None,warn=lambda *_:None),
+    n=NS(get_logger=lambda:NS(info=lambda *_:None,warn=lambda *_:None),
          core=NS(envelope=NS(confirmed=True,min_turning_radius=lambda _:1.),model=None,
                  policy=NS(radius_push_margin=1.)),
          pub_radius=NS(publish=lambda _:None))
     cap=TurningCapability(n,dict(publish_turning_radius=True,planner_server='/planner',planner_radius_param='radius',
-        controller_server='',controller_radius_param='',radius_filter_alpha=.25,radius_rel_change=.1,radius_abs_change=.05))
+        controller_server='',controller_radius_param='',radius_filter_alpha=.25,radius_rel_change=.1,radius_abs_change=.05),
+        make_client=lambda *_:FakeParameterClient(calls))
     target=('/planner','radius')
     cap.confirmed[target]=1.;cap.confirmed_at[target]=0.
     cap.tick()
@@ -124,7 +137,7 @@ def test_follower_gets_physical_radius_and_planner_gets_margin():
         planner_server='/planner',planner_radius_param='radius',
         controller_server='/controller',controller_radius_param='radius',
         radius_filter_alpha=.25,radius_rel_change=.1,radius_abs_change=.05))
-    cap._send=lambda target,value:sent.append((target,value))
+    cap._send=lambda target,value,*_:sent.append((target,value))
     cap.tick()
     assert sent==[(('/planner','radius'),pytest.approx(.96)),(('/controller','radius'),pytest.approx(.8))]
 
