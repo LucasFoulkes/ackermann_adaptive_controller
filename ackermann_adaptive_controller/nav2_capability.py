@@ -211,7 +211,9 @@ class TurningCapability(_ParameterPusher):
         horizon = core.stop_horizon()
         if horizon is not None and math.isfinite(horizon) and horizon > 0:
             self.node.pub_stop_horizon.publish(Float32(data=float(horizon)))
-        if not self.enabled or not core.envelope.confirmed:
+        # Before independent lock evidence, use the working model with its
+        # confidence derating. Nav2 must not stay on an unrelated fixed radius.
+        if not self.enabled:
             return
         quoted = self.filtered * core.policy.radius_push_margin
         for target in self.targets:

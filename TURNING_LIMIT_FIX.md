@@ -1,0 +1,11 @@
+# Validated turning limits
+
+The Sept 15 run admitted sustained left-turn response ratios near 0.10 into the curvature envelope even though the published steering model retained its earlier gains. The radius grew from 0.692m to over 5.9m, was saved, and was restored as approximately 6.52m on later launches.
+
+With validate_lat enabled, envelope observations now require an accepted training sample and agreement with the published steering model: signed observed/predicted curvature must be 0.75–1.25. Larger disagreements must be resolved through the steering-model validation path rather than silently shrinking its limits. Each update requires three separate settled maneuvers in the same travel/steering direction, each with env_evidence samples, whose mean ratios agree within 0.15. A long single turn cannot confirm an update. Pending evidence is discarded on tracking interruption or published-model change; accepted limits remain.
+
+Persisted envelope_validation_version distinguishes the new evidence from legacy unvalidated samples. Loading legacy data with validate_lat enabled discards only the old envelope; fitted steering/throttle models and calibration remain. The robot's old saved envelope was cleared explicitly; backup is ~/ros2_ws/verification/turning_limit_fix/model-before.yaml. Nav2 is initialized from the controller's saved model (or controller prior if unavailable), including confidence derating and the existing planner margin. The robot Nav2 YAML no longer contains fixed turning radii. TurningCapability continues pushing model-derived radii in both directions before and after independent-turn evidence is confirmed.
+
+Validation: 244 controller tests passed; the final expanded envelope regression file passed 8 tests, including the recorded 0.10258 ratio, wrong-sign measurements, repeated-frame protection, sensor interruption, model changes, and state migration/persistence. Robot launch rebuilt with driving disabled for verification. No physical steering calibration or moving-person odometry fix is claimed.
+
+Handoff validation: 22 capability/controller regression tests passed; launch-profile tests verify that the resolved Nav2 radii match the model-derived values in the run manifest.

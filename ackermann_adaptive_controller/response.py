@@ -105,6 +105,7 @@ class CurvatureEnvelope:
         # The steering prior, SIGNED once the core has established the
         # servo's direction (AdaptiveCore.prior_a0); kept current by it.
         self.prior_a0 = policy.prior_a0
+        self.interrupt_validation()
 
     @staticmethod
     def predict(model, qs, v):
@@ -126,6 +127,67 @@ class CurvatureEnvelope:
         (self.left if qs >= 0.0 else self.right).add(ratio)
         if v < 0.0:
             (self.left_rev if qs >= 0.0 else self.right_rev).add(ratio)
+        return True
+
+    def interrupt_validation(self):
+        """Forget uncommitted turns, retaining the last accepted limits."""
+        self._validation_model = None
+        self._turn_token = None
+        self._turn_rows = []
+        self._turn_done = False
+        self._turns = {key: deque(maxlen=3) for key in
+                       ('left', 'right', 'left_rev', 'right_rev')}
+
+    def observe_validated(self, qs, kappa, v, model, maneuver):
+        """Commit only model-consistent evidence from three separate turns.
+
+        A persistent disagreement belongs in steering-model validation, not
+        in a second path that silently overrides the working model's limits.
+        Maneuver identity includes the settled drive segment and steering side.
+        Pending evidence is deliberately not persisted across launches.
+        """
+        if not finite(qs, kappa, v) or abs(qs) < self.p.env_qs_threshold:
+            return False
+        signature = (model.a0l, model.a0r, model.a0l_rev,
+                     model.a0r_rev, model.a1, model.a2)
+        if signature != self._validation_model:
+            self.interrupt_validation()
+            self._validation_model = signature
+        key = ('left' if qs >= 0 else 'right') + ('_rev' if v < 0 else '')
+        token = (maneuver, key)
+        if token != self._turn_token:
+            self._turn_token = token
+            self._turn_rows = []
+            self._turn_done = False
+        predicted = self.predict(model, qs, v)
+        if not finite(predicted) or abs(predicted) < 1e-3:
+            return False
+        ratio = kappa / predicted
+        if not finite(ratio) or not .75 <= ratio <= 1.25:
+            # Wrong-sign or substantially weaker turns cannot erode the
+            # accepted envelope, even if repeated for thousands of frames.
+            self._turn_rows = []
+            self._turns[key].clear()
+            self._turn_done = True
+            return False
+        if self._turn_done:
+            return False
+        self._turn_rows.append(ratio)
+        if len(self._turn_rows) < self.p.env_evidence:
+            return False
+        self._turn_done = True
+        turns = self._turns[key]
+        turns.append(tuple(self._turn_rows))
+        if len(turns) < 3:
+            return False
+        means = [sum(rows)/len(rows) for rows in turns]
+        if max(means)-min(means) > .15:
+            return False
+        # Use actual measured samples, with equal evidence per maneuver.
+        values = [value for rows in turns for value in rows]
+        window = getattr(self, key)
+        window.vals.clear()
+        window.vals.extend(values[-window.vals.maxlen:])
         return True
 
     @property
