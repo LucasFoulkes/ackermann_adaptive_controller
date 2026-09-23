@@ -136,3 +136,23 @@ def test_capability_reports_unknown_as_zero_and_caps_creep_at_the_operating_spee
     core.v_op = 0.31
     cap = AdaptiveCore.capability(core)
     assert cap['creep_speed'] == pytest.approx(0.31) and cap['launch_time'] == pytest.approx(3.325)
+
+
+def test_retrying_an_unanswered_request_does_not_crash(monkeypatch):
+    # On the robot Nav2 was slow to answer; the retry cancelled the old
+    # request, whose done callback ran at once and removed the same entry,
+    # so the pusher raised KeyError and nav2_capability_bridge died.
+    import ackermann_adaptive_controller.nav2_capability as nc
+    from test_boundaries import FakeParameterClient
+    calls, clock = [], [100.0]
+    monkeypatch.setattr(nc.time, "monotonic", lambda: clock[0])
+    node = NS(get_logger=lambda: NS(info=lambda *_: None, warn=lambda *_: None))
+    p = nc._ParameterPusher(node, make_client=lambda *_: FakeParameterClient(calls))
+    target = ("/controller_server", "FollowPath.min_approach_linear_velocity")
+    p._send(target, 0.3)
+    assert len(calls) == 1
+    clock[0] += nc.RETRY + 1.0
+    p._send(target, 0.3)                      # used to raise KeyError
+    assert len(calls) == 2 and calls[0][1].cancelled()
+    calls[1][1].set_result(NS(results=[NS(successful=True, reason="")]))
+    assert p.confirmed[target] == 0.3

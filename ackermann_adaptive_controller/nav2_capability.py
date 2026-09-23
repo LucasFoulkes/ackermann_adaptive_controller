@@ -31,8 +31,9 @@ class _ParameterPusher:
         if pending is not None:
             if time.monotonic() - pending[1] < RETRY:
                 return
-            pending[0].cancel()
+            # Drop it before cancelling: cancel() runs the done callback at once.
             del self._in_flight[key]
+            pending[0].cancel()
         client = self._clients.get(server)
         if client is None:
             client = self._clients[server] = self._make_client(self.node, server)
@@ -42,7 +43,7 @@ class _ParameterPusher:
         self._in_flight[key] = (future, time.monotonic())
 
         def done(f):
-            if self._in_flight.get(key, (None,))[0] is not f:
+            if f.cancelled() or self._in_flight.get(key, (None,))[0] is not f:
                 return
             del self._in_flight[key]
             try:
