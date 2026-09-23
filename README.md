@@ -51,8 +51,9 @@ rest, and refused if that norm is not steady. "At rest" comes from odometry
 alone: speed under 0.02 m/s for 1 s. The node cannot see the throttle, so a
 car straining against stiction counts as at rest too (its norm still reads g;
 vibration is what the steadiness check refuses), and the first second of each
-stop is lost. Parameters: `odom_topic`, `accel_topic` (empty: odometry pitch
-only), `base_frame`.
+stop is lost. Each odometry sample waits up to 30 ms for the accelerometer to
+reach its stamp. Parameters: `odom_topic`, `accel_topic` (empty: odometry
+pitch only), `base_frame`.
 
 ### nav2_capability_bridge
 

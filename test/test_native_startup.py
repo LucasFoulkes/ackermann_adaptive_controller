@@ -172,3 +172,27 @@ def test_the_bridge_starts_with_the_nav2_parameters(monkeypatch):
         n.destroy_node()
     finally:
         rclpy.shutdown()
+
+
+def test_odometry_waits_for_the_accelerometer_to_reach_its_stamp(grade_node):
+    from nav_msgs.msg import Odometry
+    from sensor_msgs.msg import Imu
+    from ackermann_adaptive_controller.grade import rotation
+    node, got = grade_node, []
+    node._estimate = lambda m: got.append(m.header.stamp.nanosec)
+    node.est.accel.mount = rotation(-0.5, 0.5, -0.5, 0.5)
+
+    def at(m, t):
+        m.header.stamp.sec, m.header.stamp.nanosec = 10, t
+        return m
+    node.on_accel(at(Imu(), 0))
+    node.on_odom(at(Odometry(), 100_000_000))       # accelerometer behind: wait
+    assert got == []
+    node.on_accel(at(Imu(), 50_000_000))
+    assert got == []
+    node.on_accel(at(Imu(), 100_000_000))           # caught up: estimate now
+    assert got == [100_000_000]
+    node.on_odom(at(Odometry(), 200_000_000))
+    node._pending = (node._pending[0], 0.0)         # it never catches up: go anyway
+    node._on_wait_tick()
+    assert got == [100_000_000, 200_000_000]

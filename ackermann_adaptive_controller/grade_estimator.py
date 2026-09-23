@@ -7,7 +7,9 @@
 Publishes geometry_msgs/Vector3Stamped on /grade for every odometry sample:
 x = gravity's acceleration along the track (m/s^2, positive pushes the car
 forward), header.stamp = the odometry stamp it applies to. The math is in
-grade.GradeEstimator.
+grade.GradeEstimator. An odometry sample waits up to ACCEL_WAIT for the
+accelerometer samples up to its own stamp (rclpy takes one message per
+subscription per wake-up, so a burst would otherwise straddle it).
 """
 
 import time
@@ -25,6 +27,10 @@ from sensor_msgs.msg import Imu
 
 from .grade import GradeEstimator, rotation
 from .motion import forward_axis
+
+
+ACCEL_WAIT = 0.03    # s an odometry sample waits for the accelerometer to catch up
+ACCEL_ALIVE = 0.5    # s: an accelerometer further behind than this is not waited for
 
 
 def _stamp(msg):
@@ -45,19 +51,28 @@ class GradeEstimatorNode(Node):
         self.base_frame = str(g['base_frame'])
         self.est = GradeEstimator()
         self.last_odom_t = None
+        self._accel_t = None        # newest accelerometer stamp
+        self._pending = None        # (odometry message, wall time) awaiting the accelerometer
         sensor_qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
                                 durability=DurabilityPolicy.VOLATILE,
                                 history=HistoryPolicy.KEEP_LAST, depth=10)
         self.pub = self.create_publisher(Vector3Stamped, '/grade', 10)
         self.pub_diag = self.create_publisher(DiagnosticArray, '/diagnostics', 1)
-        self.create_subscription(Odometry, g['odom_topic'], self.on_odom, sensor_qos)
         if g['accel_topic']:
             # The mount is a static transform: look it up once, then stop listening.
             self._tf = tf2_ros.Buffer()
             self._tf_listener = tf2_ros.TransformListener(self._tf, self)
             self._tf_tried = 0.0
-            self.create_subscription(Imu, g['accel_topic'], self.on_accel, sensor_qos)
+            # Created before the odometry subscription: when both are ready,
+            # the executor serves the accelerometer first, so an odometry
+            # sample sees the accelerometer samples up to its own stamp.
+            accel_qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
+                                   durability=DurabilityPolicy.VOLATILE,
+                                   history=HistoryPolicy.KEEP_LAST, depth=100)
+            self.create_subscription(Imu, g['accel_topic'], self.on_accel, accel_qos)
+        self.create_subscription(Odometry, g['odom_topic'], self.on_odom, sensor_qos)
         self.create_timer(1.0, self.on_diagnostics)
+        self.create_timer(0.01, self._on_wait_tick)
         self.get_logger().info(f"odom={g['odom_topic']} accel={g['accel_topic'] or '-'} -> /grade")
 
     def on_accel(self, msg):
@@ -76,9 +91,31 @@ class GradeEstimatorNode(Node):
             self._tf_listener.unregister()
             self.get_logger().info(f'accelerometer mount {msg.header.frame_id} -> {self.base_frame} found')
         a = msg.linear_acceleration
-        self.est.add_accel(_stamp(msg), a.x, a.y, a.z)
+        stamp = _stamp(msg)
+        self.est.add_accel(stamp, a.x, a.y, a.z)
+        self._accel_t = stamp if self._accel_t is None else max(self._accel_t, stamp)
+        if self._pending is not None and stamp >= _stamp(self._pending[0]):
+            self._flush()
+
+    def _flush(self):
+        pending, self._pending = self._pending, None
+        if pending is not None:
+            self._estimate(pending[0])
+
+    def _on_wait_tick(self):
+        if self._pending is not None and time.monotonic() - self._pending[1] >= ACCEL_WAIT:
+            self._flush()
 
     def on_odom(self, msg):
+        self._flush()
+        t = _stamp(msg)
+        if (self.est.accel.mount is not None and self._accel_t is not None
+                and 0.0 < t - self._accel_t < ACCEL_ALIVE):
+            self._pending = (msg, time.monotonic())
+            return
+        self._estimate(msg)
+
+    def _estimate(self, msg):
         pose = msg.pose.pose
         q = pose.orientation
         # Yaw only feeds the unused yaw rate; the along-track speed is 3D.
