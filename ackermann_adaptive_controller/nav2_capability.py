@@ -1,13 +1,13 @@
-"""Report learned capability to Nav2: turning limits, and what the current
-surface allows (slowest holdable speed, launch time). Navigation keeps its
-configured values as floors; learned values only raise them."""
+"""Push a VehicleCapability to Nav2's parameters: turning limits, and what
+the surface allows (slowest holdable speed, launch time). Navigation keeps
+its configured values as floors; learned values only raise them. No ROS
+node here; nav2_capability_bridge.py is the node around it."""
 import math
 import time
 
 from rcl_interfaces.msg import ParameterType
 from rclpy.parameter import Parameter
 from rclpy.parameter_client import AsyncParameterClient
-from std_msgs.msg import Float32
 
 RETRY = 2.0          # s before an unanswered request is re-sent
 VERIFY_EVERY = 30.0  # s between read-backs of a confirmed value
@@ -112,26 +112,26 @@ class SurfaceCapability(_ParameterPusher):
                                 if parameters['movement_allowance_param'] else None)
         self.baseline = {}
 
-    def tick(self):
+    def tick(self, creep, launch):
+        """``creep`` (m/s, already capped at the operating speed) and
+        ``launch`` (s per start) as VehicleCapability carries them, 0 when
+        unknown."""
         if not self.enabled:
             return
-        core = self.node.core
-        creep, launch = core.creep_speed(), core.launch_duration()
         for target in self.speed_targets + [t for t in (self.stuck_target, self.movement_target) if t]:
             if target not in self.baseline:
                 self._read(target, lambda v, t=target: self.baseline.__setitem__(t, v))
         for target in self.speed_targets:
             if target in self.baseline:
                 floor = self.baseline[target]
-                # A lunge above the operating speed is the cruise itself.
-                value = floor if creep is None else min(max(floor, creep), max(floor, core.v_op or floor))
+                value = max(floor, creep) if creep > 0.0 else floor
                 self._push(target, value, lambda prev, v=value: abs(v - prev) >= 0.02, 'm/s')
         if self.stuck_target in self.baseline:
             floor = value = self.baseline[self.stuck_target]
-            if launch is not None:
-                # Two learned launches plus the sensing delay is not stuck yet,
-                # but stay inside the movement window.
-                value = max(floor, 2.0 * launch + core.lon_delay + core.policy.tau_d)
+            if launch > 0.0:
+                # Two starts (each budgeting half the response delay) are
+                # not stuck yet, but stay inside the movement window.
+                value = max(floor, 2.0 * launch)
                 if self.movement_target in self.baseline:
                     value = min(value, max(floor, 0.8 * self.baseline[self.movement_target]))
             self._push(self.stuck_target, value, lambda prev, v=value: abs(v - prev) >= 0.5, 's')
@@ -154,21 +154,18 @@ class TurningCapability(_ParameterPusher):
         self.alpha = float(parameters['radius_filter_alpha'])
         self.relative = float(parameters['radius_rel_change'])
         self.absolute = float(parameters['radius_abs_change'])
+        self.margin = float(parameters['radius_push_margin'])
         self.filtered = None
-        if not 0 < self.alpha <= 1 or min(self.relative, self.absolute) < 0:
-            raise ValueError('invalid turning capability filter/change thresholds')
+        if not 0 < self.alpha <= 1 or min(self.relative, self.absolute) < 0 or not self.margin > 0:
+            raise ValueError('invalid turning capability filter/change/margin parameters')
 
-    def tick(self):
-        core = self.node.core
-        raw = core.envelope.min_turning_radius(core.model)
+    def tick(self, raw):
         if not math.isfinite(raw) or raw <= 0:
             return
         self.filtered = raw if self.filtered is None else self.filtered + self.alpha * (raw - self.filtered)
-        self.node.pub_radius.publish(Float32(data=float(self.filtered)))
         if not self.enabled:
             return
         for target in self.targets:
-            value = self.filtered * (1.0 if target == self.controller_target
-                                     else core.policy.radius_push_margin)
+            value = self.filtered * (1.0 if target == self.controller_target else self.margin)
             self._push(target, value, lambda prev, v=value: abs(v - prev) >= max(
                 self.absolute, self.relative * prev))

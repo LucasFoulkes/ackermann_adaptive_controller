@@ -14,11 +14,10 @@ import os
 from dataclasses import fields
 import tempfile
 import time
-from .nav2_capability import TurningCapability, SurfaceCapability
 from .input_health import OdomHealth
 from .delivery import Delivery
 from .motion import forward_axis
-from ackermann_interfaces.msg import ActuatorState
+from ackermann_interfaces.msg import ActuatorState, VehicleCapability
 
 import rclpy
 from rclpy.executors import ExternalShutdownException
@@ -77,22 +76,6 @@ class AckermannAdaptiveController(Node):
             ('start_active', False),
             # Policy (see policy.Policy for what each one means).
             *[(name, getattr(_DEFAULTS, name)) for name in POLICY_PARAMS],
-            ('publish_turning_radius', True),
-            ('planner_server', '/planner_server'),
-            ('planner_radius_param', 'GridBased.minimum_turning_radius'),
-            ('controller_server', ''),
-            ('controller_radius_param', ''),
-            ('radius_rel_change', 0.10),
-            ('radius_abs_change', 0.05),
-            ('radius_push_period', 5.0),
-            ('radius_filter_alpha', 0.25),
-            # Surface capability -> Nav2 (learned floors for the follower's
-            # minimum speeds and the progress checker's stuck window).
-            ('publish_surface_limits', True),
-            ('approach_speed_param', 'FollowPath.min_approach_linear_velocity'),
-            ('regulated_min_speed_param', 'FollowPath.regulated_linear_scaling_min_speed'),
-            ('stuck_allowance_param', 'progress_checker.stuck_time_allowance'),
-            ('movement_allowance_param', 'progress_checker.movement_time_allowance'),
             ('state_file',
              os.path.expanduser('~/.ros/ackermann_adaptive_controller.yaml')),
             ('save_period', 30.0),
@@ -109,8 +92,6 @@ class AckermannAdaptiveController(Node):
             for name in POLICY_PARAMS}))
 
         self.state_file = str(g['state_file'])
-        self.capability = TurningCapability(self, g)
-        self.surface = SurfaceCapability(self, g)
         self.health = OdomHealth(float(g['odom_max_age']), str(g['odom_frame']), str(g['base_frame']))
         self.motion_speed_limit = float(g['motion_speed_limit'])
         self.motion_yaw_rate_limit = float(g['motion_yaw_rate_limit'])
@@ -119,6 +100,7 @@ class AckermannAdaptiveController(Node):
         self._warned_implausible = False
         self._warned_fault = False
         self.delivery = Delivery()
+        self.base_frame = str(g['base_frame'])
         self._grade = None          # (stamp, m/s^2) of the latest /grade
         self._pending = None        # (odometry message, wall time) awaiting its /grade
         self._load_state()
@@ -141,8 +123,6 @@ class AckermannAdaptiveController(Node):
         self.pub_drive = self.create_publisher(Float32, self.throttle_topic, 1)
         self.pub_diag = self.create_publisher(
             DiagnosticArray, '/diagnostics', 1)
-        self.pub_radius = self.create_publisher(
-            Float32, '~/min_turning_radius', 1)
         # One row per odometry tick for ros2 bag; field names in the layout.
         self.pub_debug = self.create_publisher(Float64MultiArray, '~/debug', 10)
 
@@ -169,14 +149,15 @@ class AckermannAdaptiveController(Node):
         self.pub_stalled = self.create_publisher(Bool, '~/stalled', latched)
         self.pub_stalled.publish(Bool(data=False))
         self._stalled_flag = False
+        self.pub_capability = self.create_publisher(VehicleCapability, '~/capability', latched)
+        self._capability = None
 
         self.create_service(SetBool, '~/set_active', self.srv_set_active)
         self.create_service(Trigger, '~/reset', self.srv_reset)
 
         self.create_timer(1.0 / PUBLISH_HZ, self.on_publish_tick)
         self.create_timer(1.0, self.on_diagnostics)
-        self.create_timer(float(g['radius_push_period']), self.capability.tick)
-        self.create_timer(float(g['radius_push_period']), self.surface.tick)
+        self.create_timer(1.0, self.publish_capability)
         self.create_timer(float(g['save_period']), self.save_state)
 
         self.get_logger().info(
@@ -290,6 +271,7 @@ class AckermannAdaptiveController(Node):
             self._stalled_flag = stalled_now
             self.pub_stalled.publish(Bool(data=stalled_now))
         self._publish_debug(t, cmd_v, cmd_w, out)
+        self.publish_capability(only_if_changed=True)
         fault = self.core.steering_fault
         if fault and not self._warned_fault:
             self.get_logger().error(
@@ -315,6 +297,21 @@ class AckermannAdaptiveController(Node):
         msg.layout.dim = [MultiArrayDimension(label=','.join(row), size=len(row),
                                               stride=len(row))]
         self.pub_debug.publish(msg)
+
+    def publish_capability(self, only_if_changed=False):
+        """What was learned, for planners: every second, and on change (a
+        radius move over 1%, a confirmation, a new surface measurement)."""
+        cap = self.core.capability()
+        last = self._capability
+        if only_if_changed and last is not None and all(
+                math.isclose(cap[k], last[k], rel_tol=0.01 if k == 'min_turning_radius' else 0.0)
+                for k in cap):
+            return
+        self._capability = cap
+        msg = VehicleCapability(**{k: (v if isinstance(v, bool) else float(v)) for k, v in cap.items()})
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = self.base_frame
+        self.pub_capability.publish(msg)
 
     def _cmd_fresh(self):
         return (self.last_cmd_t is not None

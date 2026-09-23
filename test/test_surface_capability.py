@@ -50,18 +50,28 @@ def test_recent_windows_and_surface_measurements_survive_a_restart():
     assert list(fresh.lunge.vals) == [0.45] and list(fresh.launch_time.vals) == [3.2]
 
 
+class Pusher(SurfaceCapability):
+    """The bridge's surface pusher fed what the controller publishes for a
+    core with these measurements."""
+
+    def tick(self):
+        cap = AdaptiveCore.capability(self.core)
+        super().tick(cap['creep_speed'], cap['launch_time'])
+
+
 def pusher(creep=None, launch=None, v_op=0.31):
     from test_boundaries import FakeParameterClient
     calls = []
-    node = NS(get_logger=lambda: NS(info=lambda *_: None, warn=lambda *_: None),
-              core=NS(creep_speed=lambda: creep, launch_duration=lambda: launch, v_op=v_op,
-                      lon_delay=0.45, policy=NS(tau_d=0.2)))
-    cap = SurfaceCapability(node, dict(publish_surface_limits=True, controller_server='/controller',
+    node = NS(get_logger=lambda: NS(info=lambda *_: None, warn=lambda *_: None))
+    cap = Pusher(node, dict(publish_surface_limits=True, controller_server='/controller',
         approach_speed_param='FollowPath.min_approach_linear_velocity',
         regulated_min_speed_param='FollowPath.regulated_linear_scaling_min_speed',
         stuck_allowance_param='progress_checker.stuck_time_allowance',
         movement_allowance_param='progress_checker.movement_time_allowance'),
         make_client=lambda *_: FakeParameterClient(calls))
+    cap.core = NS(creep_speed=lambda: creep, launch_duration=lambda: launch, v_op=v_op,
+                  lon_delay=0.45, policy=NS(tau_d=0.2), model=None,
+                  envelope=NS(confirmed=False, min_turning_radius=lambda _: 1.0))
     return cap, calls
 
 
@@ -114,3 +124,15 @@ def test_long_launches_never_push_the_stuck_window_past_the_movement_window():
     sent = {r.parameters[0].name: r.parameters[0].value.double_value for r, _ in calls if hasattr(r, 'parameters')}
     assert sent['progress_checker.stuck_time_allowance'] == pytest.approx(0.8*12.0)
     assert 'FollowPath.min_approach_linear_velocity' in sent  # unmeasured creep: floor is re-asserted
+
+
+def test_capability_reports_unknown_as_zero_and_caps_creep_at_the_operating_speed():
+    core = NS(creep_speed=lambda: None, launch_duration=lambda: None, v_op=0.0, lon_delay=0.45,
+              policy=NS(tau_d=0.2), model=None, envelope=NS(confirmed=True, min_turning_radius=lambda _: 0.9))
+    assert AdaptiveCore.capability(core) == dict(min_turning_radius=0.9, turning_confirmed=True,
+                                                 creep_speed=0.0, launch_time=0.0)
+    core.creep_speed, core.launch_duration = (lambda: 0.45), (lambda: 3.0)
+    assert AdaptiveCore.capability(core)['creep_speed'] == 0.0     # no operating speed yet
+    core.v_op = 0.31
+    cap = AdaptiveCore.capability(core)
+    assert cap['creep_speed'] == pytest.approx(0.31) and cap['launch_time'] == pytest.approx(3.325)

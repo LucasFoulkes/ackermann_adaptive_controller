@@ -29,18 +29,14 @@ def test_bootstrap_uses_saved_model_not_a_nav2_constant(tmp_path):
 
 
 def test_unconfirmed_working_model_updates_nav2_in_both_directions():
-    radius=[1.]
-    node=NS(core=NS(envelope=NS(confirmed=False,min_turning_radius=lambda _:radius[0]),model=None,
-                   policy=NS(radius_push_margin=1.2)),
-            pub_radius=NS(publish=lambda _:None))
-    cap=TurningCapability(node,dict(publish_turning_radius=True,
+    cap=TurningCapability(NS(),dict(publish_turning_radius=True,
         planner_server='/planner',planner_radius_param='radius',
         controller_server='/controller',controller_radius_param='radius',
-        radius_filter_alpha=1.,radius_rel_change=.1,radius_abs_change=.05))
+        radius_filter_alpha=1.,radius_rel_change=.1,radius_abs_change=.05,radius_push_margin=1.2))
     sent=[]
     def send(target,value,*_):
         sent.append((target,value));cap.confirmed[target]=value;cap.confirmed_at[target]=float('inf')
     cap._send=send
     for r in [1.,2.,.5]:
-        radius[0]=r;cap.tick()
+        cap.tick(r)
         assert sent[-2:]==[(('/planner','radius'),pytest.approx(r*1.2)),(('/controller','radius'),pytest.approx(r))]

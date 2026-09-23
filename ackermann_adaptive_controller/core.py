@@ -292,6 +292,20 @@ class AdaptiveCore:
         t = self.launch_time.value if self.launch_time.confirmed else None
         return t if t and t > 0.0 else None
 
+    def capability(self):
+        """What planners may count on, in VehicleCapability's terms (0 =
+        unknown): the worse-side minimum turning radius (derated until the
+        envelope is confirmed), the creep speed capped at the operating speed
+        (a lunge above it is the cruise itself), and the time budget of one
+        start: the launch time plus half the response delay, so that two
+        starts budget one full delay."""
+        creep, launch = self.creep_speed(), self.launch_duration()
+        return dict(
+            min_turning_radius=self.envelope.min_turning_radius(self.model),
+            turning_confirmed=bool(self.envelope.confirmed),
+            creep_speed=min(creep, self.v_op) if creep and self.v_op > 0.0 else 0.0,
+            launch_time=launch + 0.5 * (self.lon_delay + self.policy.tau_d) if launch else 0.0)
+
     # -- command history --------------------------------------------------------------
 
     def record_command(self, stamp, steering, throttle):

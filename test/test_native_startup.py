@@ -23,7 +23,7 @@ def node(tmp_path, monkeypatch):
 def test_native_startup(node):
     assert not node.active and node.pub_stalled is not None
     assert node.core.policy.launch_effort_limit == 0.85
-    assert node.capability.targets == [('/planner_server', 'GridBased.minimum_turning_radius')]
+    assert not node.has_parameter('accel_topic') and not node.has_parameter('planner_server')
     assert not node.has_parameter('validate_lon')
 
 
@@ -137,3 +137,38 @@ def test_grade_is_published_with_the_odometry_stamp(grade_node):
         node.on_odom(m)
     assert [(m.header.stamp.sec, m.header.stamp.nanosec) for m in got] == [(10, 0), (10, 100_000_000), (10, 200_000_000)]
     assert got[-1].vector.x == pytest.approx(-9.81 * math.sin(math.radians(5.0)), rel=1e-3)
+
+
+def test_capability_is_published_latched_and_on_change(node):
+    got = []
+    node.pub_capability = type('P', (), {'publish': lambda _, m: got.append(m)})()
+    node.publish_capability()
+    node.publish_capability(only_if_changed=True)             # nothing changed
+    assert len(got) == 1
+    assert got[0].min_turning_radius > 0.0 and not got[0].turning_confirmed
+    assert got[0].creep_speed == 0.0 and got[0].launch_time == 0.0   # a fresh car: unknown
+    node.core.lunge.vals.extend([0.2] * 10)
+    node.core.v_op = 0.3
+    node.publish_capability(only_if_changed=True)
+    assert len(got) == 2 and got[-1].creep_speed > 0.0
+
+
+def test_the_bridge_starts_with_the_nav2_parameters(monkeypatch):
+    monkeypatch.setenv('ROS_DOMAIN_ID', '175')
+    monkeypatch.setenv('ROS_AUTOMATIC_DISCOVERY_RANGE', 'LOCALHOST')
+    from ackermann_interfaces.msg import VehicleCapability
+    from ackermann_adaptive_controller.nav2_capability_bridge import Nav2CapabilityBridge
+    rclpy.init(args=['--ros-args', '-p', 'controller_server:=/controller_server',
+                     '-p', 'controller_radius_param:=FollowPath.minimum_turning_radius'])
+    try:
+        n = Nav2CapabilityBridge()
+        assert n.turning.targets == [('/planner_server', 'GridBased.minimum_turning_radius'),
+                                     ('/controller_server', 'FollowPath.minimum_turning_radius')]
+        assert n.turning.margin == 1.2 and n.surface.enabled
+        n.tick()                                               # nothing learned yet: nothing sent
+        n.on_capability(VehicleCapability(min_turning_radius=0.8))
+        n.tick()                                               # no Nav2 servers: waits, no crash
+        assert n.turning.filtered == pytest.approx(0.8) and not n.turning.confirmed
+        n.destroy_node()
+    finally:
+        rclpy.shutdown()
