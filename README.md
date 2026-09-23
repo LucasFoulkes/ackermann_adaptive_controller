@@ -7,7 +7,7 @@ and the model takes over as ordinary driving provides evidence.
 
 ## Nodes
 
-- `ackermann_adaptive_controller`: turns velocity commands into actuator commands and learns the vehicle; `/cmd_vel` + `/odom` + `/actuators/state` (+ `/joy` e-stop) → `/actuators/steering/command`, `/actuators/throttle/command`, `~/capability`, `~/debug`, `~/stalled`, `/diagnostics`; keeps its profile in `state_file`.
+- `ackermann_adaptive_controller`: turns velocity commands into actuator commands and learns the vehicle; `/cmd_vel` + `/odom` + `/actuators/state` → `/actuators/steering/command`, `/actuators/throttle/command`, `~/capability`, `~/debug`, `~/stalled`, `/diagnostics`; keeps its profile in `state_file`.
 - `nav2_capability_bridge`: tells Nav2 what the car can do; `/ackermann_adaptive_controller/capability` → Nav2 parameters (turning radius, creep-speed and stuck-time floors).
 
 ### ackermann_adaptive_controller

@@ -28,7 +28,6 @@ from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from geometry_msgs.msg import Twist, TwistStamped
 from nav_msgs.msg import Odometry
-from sensor_msgs.msg import Joy
 from std_msgs.msg import Bool, Float32, Float64MultiArray, MultiArrayDimension
 
 from std_srvs.srv import SetBool, Trigger
@@ -70,8 +69,6 @@ class AckermannAdaptiveController(Node):
             ('throttle_topic', '/actuators/throttle/command'),
             ('use_stamped_cmd_vel', False),
             ('cmd_vel_timeout', 0.5),
-            ('estop_joy_topic', '/joy'),
-            ('estop_button', 1),
             ('start_active', False),
             # Policy (see policy.Policy for what each one means).
             *[(name, getattr(_DEFAULTS, name)) for name in POLICY_PARAMS],
@@ -82,7 +79,6 @@ class AckermannAdaptiveController(Node):
         g = {d.name: d.value for d in p}
 
         self.cmd_vel_timeout = float(g['cmd_vel_timeout'])
-        self.estop_button = int(g['estop_button'])
         self.steering_topic = g['steering_topic']
         self.throttle_topic = g['throttle_topic']
 
@@ -103,7 +99,6 @@ class AckermannAdaptiveController(Node):
         self._load_state()
 
         self.active = bool(g['start_active'])
-        self.estopped = False
         self.cmd_v = 0.0
         self.cmd_w = 0.0
         self.last_cmd_t = None
@@ -136,9 +131,6 @@ class AckermannAdaptiveController(Node):
         else:
             self.create_subscription(
                 Twist, g['cmd_vel_topic'], self.on_cmd, 1)
-        if self.estop_button >= 0:
-            self.create_subscription(
-                Joy, g['estop_joy_topic'], self.on_joy, sensor_qos)
         latched = QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL,
                              history=HistoryPolicy.KEEP_LAST, depth=1)
@@ -184,15 +176,6 @@ class AckermannAdaptiveController(Node):
         v, w = v / scale, w / scale
         self.cmd_v, self.cmd_w = v, w
         self.last_cmd_t = time.monotonic()
-
-    def on_joy(self, msg):
-        if self.estop_button < len(msg.buttons) and \
-                msg.buttons[self.estop_button]:
-            if not self.estopped:
-                self.get_logger().error('E-STOP pressed: latching PASSIVE')
-            self.estopped = True
-            self.active = False
-            self._zero_burst()
 
     def on_delivery(self, msg):
         sample = self.delivery.accept(msg, self._now())
@@ -292,7 +275,7 @@ class AckermannAdaptiveController(Node):
 
     def on_publish_tick(self):
         """Republish at 50 Hz so the Pico watchdog never expires mid-drive."""
-        if not self.active or self.estopped:
+        if not self.active:
             return
         if not self._odom_fresh() or not self.delivery.fresh(self._now()):
             self.core.pause_learning(self._now())
@@ -314,10 +297,6 @@ class AckermannAdaptiveController(Node):
     # -- services ----------------------------------------------------------
 
     def srv_set_active(self, req, resp):
-        if req.data and self.estopped:
-            resp.success = False
-            resp.message = 'E-stop latched; call ~/reset first'
-            return resp
         self.active = bool(req.data)
         if not self.active:
             self._zero_burst()
@@ -332,11 +311,10 @@ class AckermannAdaptiveController(Node):
         self.delivery = Delivery()
         self.last_cmd_t = self.last_odom_t = None
         self.cmd_v = self.cmd_w = self.out_steer = self.out_drive = 0.0
-        self.estopped = False
         self.active = False
         self._zero_burst()
         resp.success = True
-        resp.message = 'learner reset; mode PASSIVE; e-stop cleared'
+        resp.message = 'learner reset; mode PASSIVE'
         self.get_logger().info(resp.message)
         return resp
 
@@ -391,9 +369,7 @@ class AckermannAdaptiveController(Node):
         m = self.core.model
         status = DiagnosticStatus(
             name='ackermann_adaptive_controller', hardware_id='ackermann')
-        if self.estopped:
-            status.level, status.message = DiagnosticStatus.ERROR, 'e-stopped'
-        elif not self._odom_fresh():
+        if not self._odom_fresh():
             status.level, status.message = DiagnosticStatus.ERROR, 'no odometry'
         elif not self.delivery.fresh(self._now()):
             status.level, status.message = DiagnosticStatus.ERROR, 'actuator delivery unavailable'
