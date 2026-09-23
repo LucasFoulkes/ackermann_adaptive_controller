@@ -9,7 +9,7 @@ def test_native_startup(tmp_path, monkeypatch, validate):
     monkeypatch.setenv('ROS_AUTOMATIC_DISCOVERY_RANGE', 'LOCALHOST')
     from ackermann_adaptive_controller.node import AckermannAdaptiveController
     rclpy.init(args=['--ros-args', '-p', 'start_active:=false', '-p',
-                    'state_file:='+str(tmp_path/'state.yaml'), '-p', "flight_log:=''",
+                    'state_file:='+str(tmp_path/'state.yaml'),
                     '-p', 'validate_lon:='+str(validate).lower() ])
     node = None
     try:
@@ -22,6 +22,5 @@ def test_native_startup(tmp_path, monkeypatch, validate):
         assert node.capability.targets == [('/planner_server', 'GridBased.minimum_turning_radius')]
     finally:
         if node is not None:
-            node.io.close()
             node.destroy_node()
         rclpy.shutdown()

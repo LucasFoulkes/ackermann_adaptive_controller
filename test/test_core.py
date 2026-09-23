@@ -3003,42 +3003,6 @@ def test_agreement_flags_a_fit_the_probe_contradicts():
     assert not ok and 'DISAGREE' in text and '7.3x' in text, text
 
 
-def test_flight_report_scores_a_lunging_session(tmp_path):
-    from ackermann_adaptive_controller import flight_report as fr
-    header = ('stamp,phase,active,cmd_v,cmd_w,v,vdot,psidot,qs,qd,us,ud,iw,iv,'
-              'a0l,a0r,a0lr,a0rr,a1,a2,b0,b1,b2,b3,breakaway,ready_lon,'
-              'ready_lat,stalled,blocked,fault,x,y,yaw,probe_b0,probe_eq,'
-              'err_rms,cycles\n')
-    path = tmp_path / 'flight.csv'
-    with open(path, 'w') as fh:
-        fh.write(header)
-        t = 1000.0
-        # session 1: 60 s of the gait; session 2 (after a gap): a clean cruise
-        for i in range(600):
-            t += 0.1
-            v = 0.05 + 0.45 * math.sin(math.pi * ((i % 17) / 17.0))
-            fh.write(f'{t:.3f},RUN,1,0.30,0,{v:.3f},0,0,0,0,0,0.2,0,0,'
-                     f'2,2,2,2,0,0,0.63,0.15,0,0.28,0,1,1,0,0,0,0,0,0,'
-                     f'0,0,0.2,{i // 17}\n')
-        t += 300.0
-        for i in range(600):
-            t += 0.1
-            v = min(0.3, 0.3 * i / 10)
-            fh.write(f'{t:.3f},RUN,1,0.30,0,{v:.3f},0,0,0,0,0,0.2,0,0,'
-                     f'2,2,2,2,0,0,4.6,0,0,-0.9,0.26,1,1,0,0,0,0,0,0,'
-                     f'4.6,0.20,0.01,0\n')
-        fh.write('\x00\x00garbage\n')          # a power-cut hole
-    _, rows = fr.read_log(str(path))
-    ss = fr.sessions(rows)
-    assert len(ss) == 2
-    lunge, clean = (fr.score_session(s) for s in ss)
-    assert fr.verdict(lunge).startswith('LUNGING'), fr.verdict(lunge)
-    assert lunge['cycles'] >= 30
-    assert fr.verdict(clean) == 'smooth', fr.verdict(clean)
-    assert clean['launches'] == 1 and clean['minutes'][-1]['probe_b0'] == 4.6
-    assert fr.main([str(path), '--all']) == 0
-
-
 # -- 09-01 21:00 drive: the trim steered wide on every overspeed launch --------
 
 def test_trim_integrates_curvature_error_not_yaw_rate():

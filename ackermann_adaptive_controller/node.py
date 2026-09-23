@@ -10,9 +10,8 @@ Nav2 configuration. Learning/control run on new odometry; outputs refresh at 50 
 
 import math
 import os
-import uuid
+import tempfile
 import time
-from .telemetry import BackgroundIO, save_model
 from .nav2_capability import TurningCapability, SurfaceCapability
 from .input_health import OdomHealth
 from .delivery import DeliveryHistory
@@ -31,7 +30,7 @@ from geometry_msgs.msg import Twist, TwistStamped
 from nav_msgs.msg import Odometry
 from nav2_msgs.msg import SpeedLimit
 from sensor_msgs.msg import Joy
-from std_msgs.msg import Bool, Float32
+from std_msgs.msg import Bool, Float32, Float64MultiArray, MultiArrayDimension
 
 from std_srvs.srv import SetBool, Trigger
 
@@ -131,13 +130,6 @@ class AckermannAdaptiveController(Node):
             ('state_file',
              os.path.expanduser('~/.ros/ackermann_adaptive_controller.yaml')),
             ('save_period', 30.0),
-            # Flight recorder: one CSV row per odometry tick -- every input,
-            # every internal state, every output. This is the ground truth
-            # for "what did it see, what did it try, what did it learn".
-            # Empty string disables. ~180 bytes * 10 Hz: ~150 MB/day if left
-            # running, so mind the SD card on long soak tests. The file is
-            # rotated automatically when the column set changes.
-            ('flight_log', os.path.expanduser('~/.ros/ackermann_flight.csv')),
             # Authority earned by confidence -> Nav2. controller_server
             # subscribes to this topic by default (speed_limit_topic) and
             # scales its speeds by the percentage; empty disables. The
@@ -164,42 +156,9 @@ class AckermannAdaptiveController(Node):
         self.motion_yaw_rate_limit = float(g['motion_yaw_rate_limit'])
         if not finite(self.motion_speed_limit, self.motion_yaw_rate_limit) or min(self.motion_speed_limit, self.motion_yaw_rate_limit) <= 0:
             raise ValueError('motion limits must be positive and finite')
-        self.io = BackgroundIO()
         self._warned_implausible = False
         self._warned_fault = False
         self.delivery = DeliveryHistory()
-        self._flight = None
-        path = str(g['flight_log'])
-        if path:
-            header = ('stamp,phase,active,cmd_v,cmd_w,v,vdot,psidot,'
-                      'qs,qd,us,ud,iw,iv,a0l,a0r,a0lr,a0rr,a1,a2,'
-                      'b0,b1,b2,b3,breakaway,'
-                      'ready_lon,ready_lat,stalled,blocked,fault,'
-                      'x,y,yaw,probe_b0,probe_eq,err_rms,cycles,learn,wait,unreach\n')
-            try:
-                os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
-                # Rotate a log whose columns no longer match, so one file
-                # never mixes two schemas (analysis reads the header once).
-                if os.path.exists(path):
-                    with open(path, errors='replace') as fh:
-                        old_header = fh.readline()
-                    if old_header != header:
-                        stamp = int(os.path.getmtime(path))
-                        rotated = f'{path}.{stamp}'
-                        os.replace(path, rotated)
-                        self.get_logger().info(
-                            f'flight log columns changed; '
-                            f'rotated old log to {rotated}')
-                new_file = not os.path.exists(path)
-                self._flight = open(path, 'a', buffering=1)
-                if new_file:
-                    self._flight.write(header)
-                # A controller restart within one launch also begins a new session.
-                run_id = os.environ.get('LUKUMA_RUN_ID', 'standalone') + ':' + uuid.uuid4().hex
-                self._flight.write(f'# run_id {run_id}\n')
-                self.get_logger().info(f'flight log: {path}')
-            except OSError as exc:
-                self.get_logger().warn(f'no flight log: {exc}')
         self._load_state()
 
         self.active = bool(g['start_active'])
@@ -225,6 +184,8 @@ class AckermannAdaptiveController(Node):
         self.pub_radius = self.create_publisher(
             Float32, '~/min_turning_radius', 1)
         self.pub_stop_horizon = self.create_publisher(Float32, '~/stop_horizon', 1)
+        # One row per odometry tick for ros2 bag; field names in the layout.
+        self.pub_debug = self.create_publisher(Float64MultiArray, '~/debug', 10)
         self.speed_limit_topic = str(g['speed_limit_topic'])
         self.pub_speed_limit = (
             self.create_publisher(SpeedLimit, self.speed_limit_topic, 1)
@@ -353,28 +314,7 @@ class AckermannAdaptiveController(Node):
             self.pub_stalled.publish(Bool(data=stalled_now))
 
 
-        if self._flight is not None:
-            c = self.core
-            m = c.model
-            self.io.submit(self._flight.write,
-                f'{t:.3f},{c.phase},{int(self.active)},'
-                f'{cmd_v:.3f},{cmd_w:.3f},{out.v:.3f},{c.vdot:.3f},'
-                f'{out.psidot:.3f},{c.qs:.3f},{c.qd:.3f},'
-                f'{out.steer:.3f},{out.drive:.3f},{c.iw:.3f},{c.iv:.3f},'
-                f'{m.a0l:.3f},{m.a0r:.3f},'
-                f'{m.a0l_rev:.3f},{m.a0r_rev:.3f},'
-                f'{m.a1:.3f},{m.a2:.3f},'
-                f'{m.b0:.3f},{m.b1:.3f},{m.b2:.3f},{m.b3:.3f},'
-                f'{c.breakaway:.3f},'
-                f'{int(c.ready_lon)},{int(c.ready_lat)},'
-                f'{int(out.stalled)},{int(c.blocked)},'
-                f'{int(out.steering_fault)},'
-                f'{pose.position.x:.4f},{pose.position.y:.4f},{psi:.4f},'
-                f'{c.gain_probe.b0 or 0.0:.3f},'
-                f'{c.gain_probe.eq(1.0) or 0.0:.3f},'
-                f'{c.score.err_rms or 0.0:.3f},{c.score.cycles},'
-                f'{int(out.learning)},{int(out.steer_wait)},'
-                '0\n')
+        self._publish_debug(t, cmd_v, cmd_w, out)
 
         if out.steering_fault and not self._warned_fault:
             self.get_logger().error(
@@ -387,6 +327,19 @@ class AckermannAdaptiveController(Node):
             self._warned_fault = False
 
     # -- outputs -----------------------------------------------------------
+
+    def _publish_debug(self, t, cmd_v, cmd_w, out):
+        c, m = self.core, self.core.model
+        row = dict(t=t, cmd_v=cmd_v, cmd_w=cmd_w, v=out.v, vdot=c.vdot,
+                   psidot=out.psidot, grade=c.grade, steer=out.steer,
+                   drive=out.drive, qs=c.qs, qd=c.qd, iv=c.iv, iw=c.iw,
+                   b0=m.b0, b1=m.b1, b2=m.b2, b3=m.b3,
+                   rolling=float(c.rolling), stalled=float(out.stalled),
+                   learning=float(out.learning))
+        msg = Float64MultiArray(data=[float(v) for v in row.values()])
+        msg.layout.dim = [MultiArrayDimension(label=','.join(row), size=len(row),
+                                              stride=len(row))]
+        self.pub_debug.publish(msg)
 
     def _cmd_fresh(self):
         return (self.last_cmd_t is not None
@@ -525,7 +478,10 @@ class AckermannAdaptiveController(Node):
                 self._warned_implausible = True
             return
         self._warned_implausible = False
-        self.io.submit(save_model, self.state_file, self.core.state())
+        try:
+            write_atomic(self.state_file, self.core.state())
+        except OSError as exc:
+            self.get_logger().warn(f'could not save the model: {exc}')
 
     # -- diagnostics -------------------------------------------------------
 
@@ -665,8 +621,6 @@ class AckermannAdaptiveController(Node):
             'surface_limits_confirmed': str({k[1]: round(v, 3) for k, v in self.surface.confirmed.items()}),
             'input_status': self.health.reason,
             'actuator_delivery': str(bool(self.delivery.fresh(self._now()))),
-            'telemetry_error': self.io.error or 'none',
-            'telemetry_dropped': str(self.io.dropped),
             'steering': ('FAULT - gain collapsed'
                          if self.core.steering_fault else 'ok'),
             # servo direction: established from evidence, or still the
@@ -684,6 +638,20 @@ class AckermannAdaptiveController(Node):
         self.pub_diag.publish(arr)
 
 
+def write_atomic(path, state):
+    """Write YAML so that a crash never leaves a half-written file."""
+    directory = os.path.dirname(path) or '.'
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory)
+    try:
+        with os.fdopen(fd, 'w') as fh:
+            yaml.safe_dump(state, fh)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
 def main(args=None):
     rclpy.init(args=args)
     node = AckermannAdaptiveController()
@@ -697,9 +665,6 @@ def main(args=None):
             node._zero_burst()
         except Exception:
             pass
-        node.io.close()
-        if node._flight is not None and not node.io.thread.is_alive():
-            node._flight.close()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

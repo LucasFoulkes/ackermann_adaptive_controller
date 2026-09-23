@@ -1,12 +1,10 @@
 """Control/ROS boundary failures, independent of physical motor hardware."""
 from concurrent.futures import Future
 from types import SimpleNamespace as NS
-import threading
 import pytest
 
 from ackermann_adaptive_controller.input_health import OdomHealth
 from ackermann_adaptive_controller.delivery import DeliveryHistory
-from ackermann_adaptive_controller.telemetry import BackgroundIO
 from ackermann_adaptive_controller.core import AdaptiveCore
 
 
@@ -43,26 +41,6 @@ def test_input_limits_preserve_requested_curvature():
     AckermannAdaptiveController.on_cmd(n,NS(linear=NS(x=1.),angular=NS(z=.5)))
     assert n.cmd_v==pytest.approx(.38)
     assert n.cmd_w/n.cmd_v==pytest.approx(.5)
-
-
-def test_writer_failure_does_not_escape_or_prevent_next_record():
-    writer=BackgroundIO(); seen=[]
-    def fail():raise OSError('disk full')
-    writer.submit(fail)
-    writer.submit(seen.append,'next')
-    writer.close()
-    assert 'disk full' in writer.error
-    assert seen==['next']
-
-
-def test_writer_queue_is_bounded_and_submit_never_waits_for_disk():
-    writer=BackgroundIO(capacity=1); started=threading.Event(); release=threading.Event()
-    def block():started.set();release.wait(2.)
-    writer.submit(block);assert started.wait(1.)
-    assert writer.submit(lambda:None)
-    assert not writer.submit(lambda:None)
-    assert writer.dropped==1
-    release.set();writer.close()
 
 
 def test_failed_radius_set_retries_same_value_then_confirms():
@@ -149,3 +127,13 @@ def test_follower_gets_physical_radius_and_planner_gets_margin():
     cap._send=lambda target,value:sent.append((target,value))
     cap.tick()
     assert sent==[(('/planner','radius'),pytest.approx(.96)),(('/controller','radius'),pytest.approx(.8))]
+
+
+def test_model_save_is_atomic_and_round_trips(tmp_path):
+    import yaml
+    from ackermann_adaptive_controller.node import write_atomic
+    path = tmp_path / 'sub' / 'model.yaml'
+    write_atomic(str(path), {'version': 4, 'x': [1.0]})
+    write_atomic(str(path), {'version': 4, 'x': [2.0]})
+    assert yaml.safe_load(path.read_text()) == {'version': 4, 'x': [2.0]}
+    assert [p.name for p in path.parent.iterdir()] == ['model.yaml']
