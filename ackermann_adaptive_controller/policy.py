@@ -64,6 +64,9 @@ V_FB_TAU = 0.10          # s, speed filter for feedback only (learning uses raw)
 GATE_FLOOR_FRAC = 0.35   # learning gate: 10 sigma, clamped into these x v_op
 GATE_CAP_FRAC = 0.45
 SLOPE_SKIP = 0.035       # sin(grade) over which starts are not surface evidence
+IMU_GRADE_TAU = 1.0      # s, the same low-pass on odometry vdot and accel f_x
+IMU_HOLD = 0.5           # s an IMU dropout coasts on the last grade before odometry pitch
+MAX_GRADE = 0.42         # sin(25 deg): a steeper "grade" is a sensor fault
 
 # -- identification -----------------------------------------------------------
 P0 = 10.0                # initial covariance

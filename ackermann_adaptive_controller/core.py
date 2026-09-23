@@ -97,6 +97,9 @@ class AdaptiveCore:
         self.vdot = 0.0        # propulsive acceleration: gravity removed, filtered
         self.psidot = 0.0
         self.grade = 0.0       # sin(nose-down pitch): gravity pushes forward by G*grade
+        self._grade_odom = 0.0                    # from the odometry attitude
+        self._lp_vdot = self._lp_fx = self._lp_odom = 0.0   # accelerometer grade
+        self._imu_t = None
         self._v_hist = deque(maxlen=1024)
         self._v_samples = []
         self.sigma_v = self.tick = 0.0
@@ -272,6 +275,15 @@ class AdaptiveCore:
         return {f"{'fwd' if d > 0 else 'rev'}_{'left' if s > 0 else 'right'}": v
                 for (d, s), v in self._iw_cells.items()}
 
+    @property
+    def grade_from_imu(self):
+        return self._imu_t is not None and self.now - self._imu_t <= IMU_HOLD
+
+    @property
+    def at_rest(self):
+        """Parked: not rolling, no speed, nothing on the wire."""
+        return not self.rolling and abs(self.v_fb) < 0.02 and self.prev_ud == 0.0
+
     def creep_speed(self):
         """Slowest speed this surface lets the car hold, or None."""
         return self.lunge.value if self.lunge.confirmed and self.lunge.value > 0 else None
@@ -310,7 +322,7 @@ class AdaptiveCore:
     # -- the step --------------------------------------------------------------------
 
     def step(self, t, x, y, psi, cmd_v, cmd_w, v_meas=None, psidot_meas=None,
-             passive=False, z=0.0, fwd=None):
+             passive=False, z=0.0, fwd=None, f_x=None):
         """One odometry sample in, one actuator command out.
 
         ``t`` is the odometry stamp: everything runs on measured time.
@@ -320,6 +332,8 @@ class AdaptiveCore:
         values when the odometry carries a real measured twist.
         ``passive``: someone else (the joystick) is driving; learn from the
         delivered commands, publish nothing that matters.
+        ``f_x``: calibrated accelerometer specific force along body +x over
+        the odometry interval, or None when the IMU is stale (see _grade).
         """
         if not finite(t, x, y, psi, z) or (fwd is not None and not finite(*fwd)):
             return self._stop_output()
@@ -334,9 +348,9 @@ class AdaptiveCore:
         if psidot_meas is not None and finite(psidot_meas):
             psidot_raw = float(psidot_meas)
         if fwd is not None:
-            self.grade += self.alpha * (-fwd[2] - self.grade)
-
+            self._grade_odom += self.alpha * (-fwd[2] - self._grade_odom)
         if self.phase == SENSE:
+            self._update_grade(t, 0.0, dt, f_x)
             return self._sense(t, v, dt)
         if dt > 5.0 * self.dt:
             # Odometry gap: the differenced sample is an average, not a
@@ -349,6 +363,7 @@ class AdaptiveCore:
         held = self._check_plausible(t, v, psidot_raw, dt, cmd_v, cmd_w)
         if held is not None:
             return held
+        self._update_grade(t, (v - self.v_prev) / max(t - self._v_prev_t, dt), dt, f_x)
 
         self.now = t
         self.dt = 0.8 * self.dt + 0.2 * dt
@@ -363,6 +378,30 @@ class AdaptiveCore:
         us, ud = self._control(cmd_v, cmd_w, dt)
         us, ud, stalled = self._reflex(us, ud, cmd_v, t)
         return self._publish(us, ud, learning, stalled, dt)
+
+    def _update_grade(self, t, accel, dt, f_x):
+        """Grade from the accelerometer when it is live: gravity along the
+        track is a_x - f_x, both through the same slow low-pass (vibration
+        swamps anything faster; the car's own acceleration cancels). That
+        low-pass is too slow for the foot of a ramp, so the odometry
+        attitude's fast part is added back (complementary filter): its
+        drift is removed, its response kept. A dropout coasts on the last
+        grade for IMU_HOLD, then falls back to the odometry attitude; the
+        f_x filter keeps tracking a prediction so the switch back is smooth.
+        """
+        k = 1.0 - math.exp(-dt / IMU_GRADE_TAU)
+        live = f_x is not None and finite(f_x)
+        if live:
+            self._imu_t = t
+        imu = self._imu_t is not None and t - self._imu_t <= IMU_HOLD
+        if not live:
+            f_x = accel - GRAVITY * (self.grade if imu else self._grade_odom)
+        self._lp_vdot += k * (accel - self._lp_vdot)
+        self._lp_fx += k * (f_x - self._lp_fx)
+        self._lp_odom += k * (self._grade_odom - self._lp_odom)
+        grade = ((self._lp_vdot - self._lp_fx) / GRAVITY + self._grade_odom - self._lp_odom
+                 if imu else self._grade_odom)
+        self.grade = clamp(grade, -MAX_GRADE, MAX_GRADE)
 
     def _filtered(self, state, stamp, channel):
         u = self.command_at(stamp)

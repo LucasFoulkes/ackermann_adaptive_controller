@@ -59,3 +59,22 @@ def test_delivery_loss_stops_actuation_and_learning(node):
     node.on_odom(odom())
     assert node.out_drive == 0.0 and node.core.twist.t == seen
     assert node.core._learning_after > seen               # learning suspended
+
+
+def test_the_accelerometer_waits_for_its_mount_transform(node):
+    from geometry_msgs.msg import TransformStamped
+    from sensor_msgs.msg import Imu
+    msg = Imu()
+    msg.header.frame_id = 'camera_accel_optical_frame'
+    msg.header.stamp = node.get_clock().now().to_msg()
+    msg.linear_acceleration.y = -9.81
+    node.on_accel(msg)
+    assert node.accel.mount is None                     # no TF yet: IMU unused
+    tf = TransformStamped()
+    tf.header.frame_id, tf.child_frame_id = 'base_link', 'camera_accel_optical_frame'
+    tf.transform.rotation.x, tf.transform.rotation.y = -0.5, 0.5
+    tf.transform.rotation.z, tf.transform.rotation.w = -0.5, 0.5
+    node._tf.set_transform_static(tf, 'test')
+    node._tf_tried = 0.0
+    node.on_accel(msg)
+    assert node.accel.mount is not None and len(node.accel._pending) == 1

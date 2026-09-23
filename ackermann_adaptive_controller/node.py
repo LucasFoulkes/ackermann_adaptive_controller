@@ -16,6 +16,7 @@ import time
 from .nav2_capability import TurningCapability, SurfaceCapability
 from .input_health import OdomHealth
 from .delivery import Delivery
+from .imu import AccelGrade, rotation
 from .motion import forward_axis
 from ackermann_interfaces.msg import ActuatorState
 
@@ -28,7 +29,8 @@ from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from geometry_msgs.msg import Twist, TwistStamped
 from nav_msgs.msg import Odometry
-from sensor_msgs.msg import Joy
+from sensor_msgs.msg import Imu, Joy
+import tf2_ros
 from std_msgs.msg import Bool, Float32, Float64MultiArray, MultiArrayDimension
 
 from std_srvs.srv import SetBool, Trigger
@@ -62,6 +64,9 @@ class AckermannAdaptiveController(Node):
             ('odom_frame', 'odom'),
             ('base_frame', 'base_link'),
             ('odom_max_age', 0.5),
+            # Accelerometer (only linear_acceleration is used, for the grade);
+            # empty disables it and the odometry attitude gives the grade.
+            ('accel_topic', '/camera/camera/accel/sample'),
             ('motion_speed_limit', 0.38),
             ('motion_yaw_rate_limit', 0.45),
             ('cmd_vel_topic', '/cmd_vel'),
@@ -116,6 +121,8 @@ class AckermannAdaptiveController(Node):
         self._warned_implausible = False
         self._warned_fault = False
         self.delivery = Delivery()
+        self.accel = AccelGrade()
+        self.base_frame = str(g['base_frame'])
         self._load_state()
 
         self.active = bool(g['start_active'])
@@ -154,6 +161,12 @@ class AckermannAdaptiveController(Node):
         else:
             self.create_subscription(
                 Twist, g['cmd_vel_topic'], self.on_cmd, 1)
+        if g['accel_topic']:
+            # The mount is a static transform: look it up once, then stop listening.
+            self._tf = tf2_ros.Buffer()
+            self._tf_listener = tf2_ros.TransformListener(self._tf, self)
+            self._tf_tried = 0.0
+            self.create_subscription(Imu, g['accel_topic'], self.on_accel, sensor_qos)
         if self.estop_button >= 0:
             self.create_subscription(
                 Joy, g['estop_joy_topic'], self.on_joy, sensor_qos)
@@ -219,6 +232,24 @@ class AckermannAdaptiveController(Node):
         if not self.delivery.fresh(self._now()):
             self.out_steer = self.out_drive = 0.0
 
+    def on_accel(self, msg):
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if self.accel.mount is None:
+            if time.monotonic() - self._tf_tried < 0.5:
+                return
+            self._tf_tried = time.monotonic()
+            try:
+                tf = self._tf.lookup_transform(self.base_frame, msg.header.frame_id,
+                                               rclpy.time.Time())
+            except tf2_ros.TransformException:
+                return
+            q = tf.transform.rotation
+            self.accel.mount = rotation(q.x, q.y, q.z, q.w)
+            self._tf_listener.unregister()
+            self.get_logger().info(f'accelerometer mount {msg.header.frame_id} -> {self.base_frame} found')
+        a = msg.linear_acceleration
+        self.accel.add(stamp, a.x, a.y, a.z)
+
     def on_odom(self, msg):
         now = self._now()
         if not self.health.accept(msg, now):
@@ -248,7 +279,8 @@ class AckermannAdaptiveController(Node):
         out = self.core.step(
             t, pose.position.x, pose.position.y, psi, cmd_v, cmd_w,
             v_meas=v_meas, psidot_meas=psidot_meas, passive=not self.active,
-            z=pose.position.z, fwd=forward_axis(q.x, q.y, q.z, q.w))
+            z=pose.position.z, fwd=forward_axis(q.x, q.y, q.z, q.w),
+            f_x=self.accel.forward_force(t, self.core.at_rest))
         self.out_steer, self.out_drive = out.steer, out.drive
         stalled_now = bool(out.stalled or self.core.blocked)
         if stalled_now != self._stalled_flag:
@@ -427,7 +459,10 @@ class AckermannAdaptiveController(Node):
         pairs = {
             'active': str(self.active),
             'phase': c.phase,
-            'speed': f'v={c.v:.3f} v_op={c.v_op:.3f} grade={c.grade:+.3f}',
+            'speed': f'v={c.v:.3f} v_op={c.v_op:.3f}',
+            'grade': (f'{c.grade:+.3f} from ' + ('accelerometer' if c.grade_from_imu else 'odometry')
+                      + (f' (scale {self.accel.scale:.3f})' if self.accel.scale else
+                         ' (accelerometer uncalibrated)' if self.accel.mount else '')),
             'steering_model': (f'fwd L{m.a0l:.2f} R{m.a0r:.2f} rev L{m.a0l_rev:.2f} '
                                f'R{m.a0r_rev:.2f} a1={m.a1:+.3f} a2={m.a2:+.2f} n={m.n_lat}'),
             'throttle_model': f'b0={m.b0:.2f} b1={m.b1:+.3f} b2={m.b2:+.2f} b3={m.b3:+.3f} n={m.n_lon}',

@@ -24,6 +24,7 @@ class Plant:
         self.qs = self.qd = 0.0
         self.x = self.y = self.z = self.psi = self.v = 0.0
         self.theta = 0.0      # road pitch along the heading, nose-up positive
+        self.accel = 0.0      # along-track acceleration of the last step
         self.rng = random.Random(seed)
         self.pose_noise = pose_noise
 
@@ -34,6 +35,11 @@ class Plant:
     rev_gain_scale = 1.0  # steering gain multiplier while v < 0 (caster)
     ramp = None       # callable x -> dh/dx: a road that climbs along world x
     pitch_noise = 0.0 # attitude noise on the reported pitch, radians
+    pitch_bias = 0.0  # visual-odometry pitch drift, radians
+    imu = None        # an AccelGrade fed from a camera-mounted accelerometer
+    accel_scale = 1.0 # accelerometer scale error
+    accel_noise = 0.0 # m/s^2 per sample while moving (vibration); 0.04 parked
+    imu_gap = None    # callable t -> True while the IMU stream is stalled
     G = 9.81
 
     def step(self, us, ud, dt):
@@ -63,6 +69,7 @@ class Plant:
         v_new = self.v + vdot * dt
         if self.kinetic and v_new * self.v < 0.0 and abs(ud) < 0.05:
             v_new = 0.0            # friction stops it, does not reverse it
+        self.accel = (v_new - self.v) / dt
         self.v = v_new
 
         a_gain = self.a0 if self.qs >= 0.0 or self.a0_right is None \
@@ -77,11 +84,21 @@ class Plant:
         self.y += ground * math.sin(self.psi)
         self.z += self.v * math.sin(self.theta) * dt
 
+    def accel_sample(self):
+        """Raw specific force in the camera optical frame (x right, y down,
+        z forward): body f = (vdot + g sin(pitch), v * yaw rate, g cos(pitch))."""
+        sd = self.accel_noise if abs(self.v) > 1e-3 else min(self.accel_noise, 0.04)
+        n = lambda: self.rng.gauss(0.0, sd) if sd else 0.0
+        fx = self.accel + self.G * math.sin(self.theta)
+        fy = self.v * self.v * (self.a0 * self.qs)
+        fz = self.G * math.cos(self.theta)
+        return tuple(self.accel_scale * c + n() for c in (-fy, -fz, fx))
+
     def observe3(self):
         """(x, y, z, yaw, body-forward unit vector), noisy."""
         x, y, psi = self.observe()
-        th = self.theta + self.rng.gauss(0.0, self.pitch_noise) \
-            if self.pitch_noise else self.theta
+        th = self.theta + self.pitch_bias + (self.rng.gauss(0.0, self.pitch_noise)
+                                             if self.pitch_noise else 0.0)
         fwd = (math.cos(th) * math.cos(psi), math.cos(th) * math.sin(psi),
                math.sin(th))
         return x, y, self.z, psi, fwd
@@ -111,7 +128,7 @@ class RobotPlant(Plant):
         if was_still:
             qd_eff = math.copysign(max(abs(self.qd) - self.deadband, 0.0), self.qd)
             if abs(self.b0 * qd_eff - self.G * math.sin(self.theta)) <= self.static:
-                self.v = 0.0
+                self.v = self.accel = 0.0
 
 
 def ramp(x0, length, deg, blend=0.5):
@@ -147,9 +164,13 @@ def drive(core, plant, cmd, seconds, t0=0.0, dt=0.1, substeps=5):
     for _ in range(n):
         cv, cw = cmd(t - t0)
         x, y, z, psi, fwd = plant.observe3()
-        out = core.step(t, x, y, psi, cv, cw, z=z, fwd=fwd)
+        f_x = plant.imu.forward_force(t, core.at_rest) if plant.imu else None
+        out = core.step(t, x, y, psi, cv, cw, z=z, fwd=fwd, f_x=f_x)
         # The Pico holds the command between odometry samples.
-        for _ in range(substeps):
+        for k in range(substeps):
             plant.step(out.steer, out.drive, dt / substeps)
+            ts = t + (k + 1) * dt / substeps
+            if plant.imu and not (plant.imu_gap and plant.imu_gap(ts)):
+                plant.imu.add(ts, *plant.accel_sample())
         t += dt
     return out, t
