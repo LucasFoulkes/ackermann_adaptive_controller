@@ -4,8 +4,8 @@
 
 """ROS transport for the adaptive Ackermann controller (all I/O lives here).
 
-Learning and control run on each new odometry sample, paired with the /grade
-of the same stamp; the outputs are republished at 50 Hz so the Pico's
+Learning and control run on each new odometry sample (its gravity-aligned
+orientation also gives the road grade); the outputs are republished at 50 Hz so the Pico's
 watchdog never expires mid-drive.
 """
 
@@ -26,7 +26,7 @@ from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
                        ReliabilityPolicy)
 
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
-from geometry_msgs.msg import Twist, TwistStamped, Vector3Stamped
+from geometry_msgs.msg import Twist, TwistStamped
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Joy
 from std_msgs.msg import Bool, Float32, Float64MultiArray, MultiArrayDimension
@@ -36,10 +36,9 @@ from std_srvs.srv import SetBool, Trigger
 import yaml
 
 from .core import RUN, AdaptiveCore, Policy, finite
+from .policy import GRAVITY
 
 PUBLISH_HZ = 50.0
-GRADE_STALE = 0.5   # s a /grade may lag the odometry stamp before it is unknown
-GRADE_WAIT = 0.03   # s an odometry sample waits for the /grade of its own stamp
 
 # Policy fields exposed as ROS parameters (defaults from Policy, so the two
 # cannot drift apart).
@@ -101,8 +100,6 @@ class AckermannAdaptiveController(Node):
         self._warned_fault = False
         self.delivery = Delivery()
         self.base_frame = str(g['base_frame'])
-        self._grade = None          # (stamp, m/s^2) of the latest /grade
-        self._pending = None        # (odometry message, wall time) awaiting its /grade
         self._load_state()
 
         self.active = bool(g['start_active'])
@@ -139,7 +136,6 @@ class AckermannAdaptiveController(Node):
         else:
             self.create_subscription(
                 Twist, g['cmd_vel_topic'], self.on_cmd, 1)
-        self.create_subscription(Vector3Stamped, '/grade', self.on_grade, sensor_qos)
         if self.estop_button >= 0:
             self.create_subscription(
                 Joy, g['estop_joy_topic'], self.on_joy, sensor_qos)
@@ -206,36 +202,7 @@ class AckermannAdaptiveController(Node):
         if not self.delivery.fresh(self._now()):
             self.out_steer = self.out_drive = 0.0
 
-    def on_grade(self, msg):
-        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-        if not finite(stamp, msg.vector.x):
-            return
-        self._grade = (stamp, msg.vector.x)
-        if self._pending is not None and stamp >= _stamp(self._pending[0]):
-            self._flush_pending()
-
-    def _grade_at(self, t):
-        """g_along for odometry stamp ``t`` (m/s^2), or None if stale."""
-        if self._grade is None or t - self._grade[0] > GRADE_STALE:
-            return None
-        return self._grade[1]
-
-    def _flush_pending(self):
-        pending, self._pending = self._pending, None
-        if pending is not None:
-            self._control(pending[0])
-
     def on_odom(self, msg):
-        """Run on this sample now if its /grade is here (or /grade is stale:
-        waiting would not help), else hold it for GRADE_WAIT."""
-        self._flush_pending()
-        t = _stamp(msg)
-        if self._grade is not None and self._grade[0] < t and self._grade_at(t) is not None:
-            self._pending = (msg, time.monotonic())
-            return
-        self._control(msg)
-
-    def _control(self, msg):
         now = self._now()
         if not self.health.accept(msg, now):
             self.core.pause_learning(now)
@@ -263,8 +230,7 @@ class AckermannAdaptiveController(Node):
         out = self.core.step(
             t, pose.position.x, pose.position.y, psi, cmd_v, cmd_w,
             v_meas=v_meas, psidot_meas=psidot_meas, passive=not self.active,
-            z=pose.position.z, fwd=forward_axis(q.x, q.y, q.z, q.w),
-            grade=self._grade_at(t))
+            z=pose.position.z, fwd=forward_axis(q.x, q.y, q.z, q.w))
         self.out_steer, self.out_drive = out.steer, out.drive
         stalled_now = bool(out.stalled or self.core.blocked)
         if stalled_now != self._stalled_flag:
@@ -326,8 +292,6 @@ class AckermannAdaptiveController(Node):
 
     def on_publish_tick(self):
         """Republish at 50 Hz so the Pico watchdog never expires mid-drive."""
-        if self._pending is not None and time.monotonic() - self._pending[1] >= GRADE_WAIT:
-            self._flush_pending()          # its /grade is late: run on the last one
         if not self.active or self.estopped:
             return
         if not self._odom_fresh() or not self.delivery.fresh(self._now()):
@@ -365,7 +329,6 @@ class AckermannAdaptiveController(Node):
     def srv_reset(self, _req, resp):
         self.core.reset()
         self.health = OdomHealth(self.health.max_age, self.health.odom_frame, self.health.base_frame)
-        self._pending = None
         self.delivery = Delivery()
         self.last_cmd_t = self.last_odom_t = None
         self.cmd_v = self.cmd_w = self.out_steer = self.out_drive = 0.0
@@ -463,8 +426,7 @@ class AckermannAdaptiveController(Node):
             'active': str(self.active),
             'phase': c.phase,
             'speed': f'v={c.v:.3f} v_op={c.v_op:.3f}',
-            'grade': (f'{c.grade:+.3f}' if c.grade_known else
-                      'unknown (/grade stale): flat assumed, throttle and surface learning suspended'),
+            'grade': f'{GRAVITY * c.grade:+.3f} m/s^2',
             'steering_model': (f'fwd L{m.a0l:.2f} R{m.a0r:.2f} rev L{m.a0l_rev:.2f} '
                                f'R{m.a0r_rev:.2f} a1={m.a1:+.3f} a2={m.a2:+.2f} n={m.n_lat}'),
             'throttle_model': f'b0={m.b0:.2f} b1={m.b1:+.3f} b2={m.b2:+.2f} b3={m.b3:+.3f} n={m.n_lon}',

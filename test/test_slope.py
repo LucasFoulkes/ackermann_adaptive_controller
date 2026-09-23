@@ -3,19 +3,9 @@ import math
 
 import pytest
 
-from ackermann_adaptive_controller.grade import GradeEstimator, rotation
 from ackermann_adaptive_controller.motion import forward_axis
-from plant import RobotPlant, drive, ramp
-from test_control import mean, trace, trained
-
-OPTICAL = rotation(-0.5, 0.5, -0.5, 0.5)   # camera optical frame -> base_link
-
-
-def with_imu(plant, scale=1.0, noise=0.5):
-    plant.imu, plant.accel_scale, plant.accel_noise = True, scale, noise
-    plant.grader = GradeEstimator()
-    plant.grader.accel.mount = OPTICAL
-    return plant
+from plant import drive, ramp
+from test_control import mean, trained
 
 
 def on_ramp(core, plant, t, cmd, start, length=6.0, seconds=30.0):
@@ -95,44 +85,3 @@ def test_a_start_on_a_hill_is_not_learned_as_a_harder_surface():
     assert core.deadband.raw(1.0) < band + 0.05
     assert list(core.lunge.vals) == lunges
     assert list(core.launch_time.vals) == launches
-
-
-def test_the_accelerometer_grade_ignores_visual_odometry_pitch_drift():
-    core, plant, t = trained(with_imu(RobotPlant(), scale=2.0))
-    assert plant.grader.accel.scale == pytest.approx(0.5, rel=0.02)
-    plant.pitch_bias = math.radians(3.0)         # the odometry now claims a hill
-    t, v, _ = trace(core, plant, (0.35, 0.0), 15.0, t)
-    assert abs(core.grade) < 0.01 and mean(v[-50:]) == pytest.approx(0.35, abs=0.03)
-    plant.imu = False                            # without it, the drift is a hill
-    t, v, _ = trace(core, plant, (0.35, 0.0), 3.0, t)
-    assert core.grade == pytest.approx(-math.sin(math.radians(3.0)), abs=0.005)
-
-
-@pytest.mark.parametrize('deg', [8.0, -8.0])
-def test_a_ramp_on_accelerometer_grade_through_imu_stalls(deg):
-    plant = with_imu(RobotPlant(), scale=2.0)
-    core, plant, t = trained(plant)
-    plant.pitch_bias = math.radians(3.0)         # odometry attitude drifted
-    plant.imu_gap = lambda ts: ts % 1.0 < 0.3    # a 300 ms USB stall every second
-    plant.deg = deg
-    on_grade, settled, t = on_ramp(core, plant, t, 0.35, plant.x + 1.0)
-    assert len(settled) > 10 and 0.0 < min(on_grade) and max(on_grade) < 0.85
-    assert mean(settled) == pytest.approx(0.35, abs=0.05)
-    assert core.n_glitch_holds == 0 and core.n_implausible == 0
-
-
-def test_a_stale_grade_keeps_control_but_learns_no_throttle_or_surface():
-    core, plant, t = trained()
-    lon, band = list(core.lon.theta), core.deadband.raw(1.0)
-    lunges, launches = list(core.lunge.vals), list(core.launch_time.vals)
-    plant.stale_grade = lambda ts: True           # the grade_estimator died
-    for _ in range(2):
-        t, v, _ = trace(core, plant, (0.35, 0.0), 8.0, t)
-        assert mean(v[-30:]) == pytest.approx(0.35, abs=0.05)   # still drives
-        assert not core.grade_known
-        _, t = drive(core, plant, lambda s: (0.0, 0.0), 3.0, t0=t)
-    assert list(core.lon.theta) == lon and core.deadband.raw(1.0) == band
-    assert list(core.lunge.vals) == lunges and list(core.launch_time.vals) == launches
-    plant.stale_grade = None                      # back: learning resumes
-    t, v, _ = trace(core, plant, (0.35, 0.0), 8.0, t)
-    assert list(core.lon.theta) != lon

@@ -12,8 +12,6 @@ a model that does not describe the robot.
 import math
 import random
 
-from ackermann_adaptive_controller.grade import GradeEstimator
-
 
 class Plant:
     """Bicycle-ish plant with first-order actuators and quadratic drag."""
@@ -38,12 +36,6 @@ class Plant:
     ramp = None       # callable x -> dh/dx: a road that climbs along world x
     pitch_noise = 0.0 # attitude noise on the reported pitch, radians
     pitch_bias = 0.0  # visual-odometry pitch drift, radians
-    grader = None     # the GradeEstimator the controller's /grade comes from
-    imu = False       # feed it a camera-mounted accelerometer
-    stale_grade = None  # callable t -> True while /grade does not arrive
-    accel_scale = 1.0 # accelerometer scale error
-    accel_noise = 0.0 # m/s^2 per sample while moving (vibration); 0.04 parked
-    imu_gap = None    # callable t -> True while the IMU stream is stalled
     G = 9.81
 
     def step(self, us, ud, dt):
@@ -87,16 +79,6 @@ class Plant:
         self.x += ground * math.cos(self.psi)
         self.y += ground * math.sin(self.psi)
         self.z += self.v * math.sin(self.theta) * dt
-
-    def accel_sample(self):
-        """Raw specific force in the camera optical frame (x right, y down,
-        z forward): body f = (vdot + g sin(pitch), v * yaw rate, g cos(pitch))."""
-        sd = self.accel_noise if abs(self.v) > 1e-3 else min(self.accel_noise, 0.04)
-        n = lambda: self.rng.gauss(0.0, sd) if sd else 0.0
-        fx = self.accel + self.G * math.sin(self.theta)
-        fy = self.v * self.v * (self.a0 * self.qs)
-        fz = self.G * math.cos(self.theta)
-        return tuple(self.accel_scale * c + n() for c in (-fy, -fz, fx))
 
     def observe3(self):
         """(x, y, z, yaw, body-forward unit vector), noisy."""
@@ -156,32 +138,22 @@ def settle_sense(core, plant, dt=0.1, seconds=3.0):
     for _ in range(n):
         t += dt
         x, y, psi = plant.observe()
-        core.step(t, x, y, psi, 0.0, 0.0, grade=0.0)
+        core.step(t, x, y, psi, 0.0, 0.0)
     return t
 
 
 def drive(core, plant, cmd, seconds, t0=0.0, dt=0.1, substeps=5):
     """Closed-loop run. ``cmd`` is a callable t -> (v_star, omega_star).
-
-    The grade comes from a GradeEstimator on the same odometry sample (the
-    node pairs /odom with the /grade of the same stamp)."""
-    if plant.grader is None:
-        plant.grader = GradeEstimator()
+    The core takes the grade from the reported attitude (``fwd``)."""
     t = t0
     out = None
     n = int(seconds / dt)
     for _ in range(n):
         cv, cw = cmd(t - t0)
         x, y, z, psi, fwd = plant.observe3()
-        grade = plant.grader.update(t, x, y, z, psi, fwd)
-        if plant.stale_grade and plant.stale_grade(t):
-            grade = None
-        out = core.step(t, x, y, psi, cv, cw, z=z, fwd=fwd, grade=grade)
+        out = core.step(t, x, y, psi, cv, cw, z=z, fwd=fwd)
         # The Pico holds the command between odometry samples.
-        for k in range(substeps):
+        for _ in range(substeps):
             plant.step(out.steer, out.drive, dt / substeps)
-            ts = t + (k + 1) * dt / substeps
-            if plant.imu and not (plant.imu_gap and plant.imu_gap(ts)):
-                plant.grader.add_accel(ts, *plant.accel_sample())
         t += dt
     return out, t

@@ -100,8 +100,6 @@ class AdaptiveCore:
         self.vdot = 0.0        # propulsive acceleration: gravity removed, filtered
         self.psidot = 0.0
         self.grade = 0.0       # sin(nose-down pitch): gravity pushes forward by G*grade
-        self.grade_known = False
-        self._grade_lost_t = float('-inf')        # last tick without a fresh grade
         self._v_hist = deque(maxlen=1024)
         self._v_samples = []
         self.sigma_v = self.tick = 0.0
@@ -133,7 +131,7 @@ class AdaptiveCore:
         # speed) and the time from request to wheels turning.
         self.lunge = _Window(DEADBAND_EVIDENCE)
         self.launch_time = _Window(DEADBAND_EVIDENCE)
-        self._lunge_until, self._lunge_peak, self._lunge_from = None, 0.0, 0.0
+        self._lunge_until, self._lunge_peak = None, 0.0
 
         # Delivered actuator commands (stamp, steer, throttle). The node
         # records what the Pico acknowledged; without it (tests) the core
@@ -277,12 +275,6 @@ class AdaptiveCore:
         return {f"{'fwd' if d > 0 else 'rev'}_{'left' if s > 0 else 'right'}": v
                 for (d, s), v in self._iw_cells.items()}
 
-    def _grade_clean(self, since):
-        """The grade has been known on every tick since ``since``: only then
-        may a sample teach the throttle, the breakaway or the surface (a hill
-        seen as flat would be learned as bias, friction or a harder surface)."""
-        return self._grade_lost_t < since
-
     def creep_speed(self):
         """Slowest speed this surface lets the car hold, or None."""
         return self.lunge.value if self.lunge.confirmed and self.lunge.value > 0 else None
@@ -335,20 +327,18 @@ class AdaptiveCore:
     # -- the step --------------------------------------------------------------------
 
     def step(self, t, x, y, psi, cmd_v, cmd_w, v_meas=None, psidot_meas=None,
-             passive=False, z=0.0, fwd=None, grade=None):
+             passive=False, z=0.0, fwd=None):
         """One odometry sample in, one actuator command out.
 
         ``t`` is the odometry stamp: everything runs on measured time.
         ``fwd`` is body +x as a unit vector in the odometry frame (from the
         orientation quaternion); with ``z`` it makes the speed 3D and gives
-        the grade. ``v_meas``/``psidot_meas`` replace the pose-differenced
+        the grade: the odometry frame is gravity-aligned (REP-105), so
+        gravity pushes the car forward by G * sin(nose-down pitch) =
+        -G * fwd_z, lightly low-passed. ``v_meas``/``psidot_meas`` replace the pose-differenced
         values when the odometry carries a real measured twist.
         ``passive``: someone else (the joystick) is driving; learn from the
         delivered commands, publish nothing that matters.
-        ``grade``: gravity's acceleration along the track (m/s^2, positive
-        pushes the car forward) at this stamp, or None when it is unknown
-        or stale: control then assumes flat ground and nothing surface- or
-        throttle-shaped is learned.
         """
         if not finite(t, x, y, psi, z) or (fwd is not None and not finite(*fwd)):
             return self._stop_output()
@@ -362,11 +352,9 @@ class AdaptiveCore:
             v = float(v_meas)
         if psidot_meas is not None and finite(psidot_meas):
             psidot_raw = float(psidot_meas)
-        if grade is not None and finite(grade):
-            self.grade = clamp(grade / GRAVITY, -MAX_GRADE, MAX_GRADE)
-            self.grade_known = True
-        else:
-            self.grade, self.grade_known, self._grade_lost_t = 0.0, False, t
+        if fwd is not None:
+            k = clamp(dt / SENSOR_TAU, 0.05, 0.6)
+            self.grade = clamp(self.grade + k * (-fwd[2] - self.grade), -MAX_GRADE, MAX_GRADE)
         if self.phase == SENSE:
             return self._sense(t, v, dt)
         if dt > 5.0 * self.dt:
@@ -511,7 +499,7 @@ class AdaptiveCore:
         if self._lunge_until is not None:
             self._lunge_peak = max(self._lunge_peak, abs(self.v_fast))
             if self.now >= self._lunge_until:
-                if abs(self.grade) < SLOPE_SKIP and self._grade_clean(self._lunge_from):   # a hill is not the surface
+                if abs(self.grade) < SLOPE_SKIP:   # a hill is not the surface
                     self.lunge.add(self._lunge_peak)
                 self._lunge_until = None
         if not self.rolling:
@@ -555,9 +543,7 @@ class AdaptiveCore:
         # influence.
         self._post_latch_until = now + self.lon_delay
         self._lunge_until, self._lunge_peak = now + self.lon_delay + p.tau_d, abs(self.v_fast)
-        self._lunge_from = now
-        if (self._stall_since is not None and now > self._stall_since and abs(self.grade) < SLOPE_SKIP
-                and self._grade_clean(self._stall_since)):
+        if self._stall_since is not None and now > self._stall_since and abs(self.grade) < SLOPE_SKIP:
             self.launch_time.add(now - self._stall_since)
         self._roll_since = self._dir_since = now
         self._roll_dir = d = sgn(self.v_fast) or 1.0
@@ -573,7 +559,7 @@ class AdaptiveCore:
         if not self.ff_trusted(d) and flat is not None:
             # No trusted model: seed cruise with the derated breakaway.
             self.iv = d * min(DEADBAND_TRUST * flat, self._static_cap(d))
-        if flat is not None and sgn(v) == d and self._grade_clean(now - self.lon_delay - p.tau_d):
+        if flat is not None and sgn(v) == d:
             slow = self._wire_on_since is not None and t - self._wire_on_since > DEADBAND_SLOW_START
             (self.deadband.observe if slow else self.deadband.observe_upper)(d, flat)
 
@@ -597,8 +583,7 @@ class AdaptiveCore:
         ok = False
         stuck = self._stall_since is not None or self.blocked
         if (self._settled(self.lon_delay + p.tau_d, self._roll_since) and in_regime and not stuck
-                and abs(self.vdot) < self._a_limit() and abs(v) > self.gate_d
-                and self._grade_clean(self.now - self.lon_delay - p.tau_d)):
+                and abs(self.vdot) < self._a_limit() and abs(v) > self.gate_d):
             u = self.command_at(self.now - self.lon_delay)
             if u is not None and abs(u[1]) >= self._dead_wire(sgn(u[1])):
                 if self.lon.update([self._ud_f, 1.0, v_reg * abs(v_reg), sgn(v)], self.vdot, self.lam):
