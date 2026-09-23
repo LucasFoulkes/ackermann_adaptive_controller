@@ -96,7 +96,7 @@ def test_radius_poll_reads_without_rebuilding_and_detects_reset():
     client=NS(service_is_ready=lambda:True,call_async=call)
     n=NS(create_client=lambda *_:client,get_logger=lambda:NS(info=lambda *_:None,warn=lambda *_:None),
          core=NS(envelope=NS(confirmed=True,min_turning_radius=lambda _:1.),model=None,
-                 stop_horizon=lambda:None,policy=NS(radius_push_margin=1.)),
+                 policy=NS(radius_push_margin=1.)),
          pub_radius=NS(publish=lambda _:None))
     cap=TurningCapability(n,dict(publish_turning_radius=True,planner_server='/planner',planner_radius_param='radius',
         controller_server='',controller_radius_param='',radius_filter_alpha=.25,radius_rel_change=.1,radius_abs_change=.05))
@@ -118,7 +118,7 @@ def test_follower_gets_physical_radius_and_planner_gets_margin():
     from ackermann_adaptive_controller.nav2_capability import TurningCapability
     sent=[]
     node=NS(core=NS(envelope=NS(confirmed=True,min_turning_radius=lambda _:.8),model=None,
-                   stop_horizon=lambda:None,policy=NS(radius_push_margin=1.2)),
+                   policy=NS(radius_push_margin=1.2)),
             pub_radius=NS(publish=lambda _:None))
     cap=TurningCapability(node,dict(publish_turning_radius=True,
         planner_server='/planner',planner_radius_param='radius',

@@ -22,7 +22,6 @@ from .identification import RLS, DelayBank
 from .validated_identification import ValidatedDelayBank, ValidatedSteeringBank
 from .motion import TwistEstimator
 from .response import Model, CurvatureEnvelope, DeadBand, GainProbe, _Window
-from .scoring import DriveScore
 from .driving import DrivingControl
 
 GRAVITY = 9.81
@@ -216,10 +215,7 @@ class AdaptiveCore(DrivingControl):
         self.launch_time = _Window(p.deadband_evidence)
         self._lunge_until = None
         self._lunge_peak = 0.0
-        self.score = DriveScore()
-        # odometry-health counters (see DriveScore.count): a glitch hold
-        # is a tick answered with the holding wire, an implausible
-        # episode a stream distrusted for odom_glitch_hold
+        # odometry health: glitch ticks held, implausible episodes
         self.n_glitch_holds = 0
         self.n_implausible = 0
 
@@ -540,21 +536,10 @@ class AdaptiveCore(DrivingControl):
 
     def step(self, t, x, y, psi, cmd_v, cmd_w, applied=None,
              v_meas=None, psidot_meas=None, passive=None, z=0.0, fwd=None):
-        """One odometry sample in, one actuator command out (see _step).
-        Every path through it -- held, zeroed, published -- is scored."""
-        out = self._step(t, x, y, psi, cmd_v, cmd_w, applied=applied,
-                         v_meas=v_meas, psidot_meas=psidot_meas, passive=passive,
-                         z=z, fwd=fwd)
-        if self.phase == RUN:
-            self.score.observe(
-                t, cmd_v, out.v, out.stalled, self.stall_cmd_min,
-                self.gate_d,
-                # the overshoot has peaked within a few actuation delays
-                # of reaching the command; three covers a 1 s vehicle
-                3.0 * (self.lon_bank.delay + self.policy.tau_d),
-                cmd_w=cmd_w, psidot=out.psidot,
-                kappa_max=self.envelope.max_curvature(self.model))
-        return out
+        """One odometry sample in, one actuator command out (see _step)."""
+        return self._step(t, x, y, psi, cmd_v, cmd_w, applied=applied,
+                          v_meas=v_meas, psidot_meas=psidot_meas, passive=passive,
+                          z=z, fwd=fwd)
 
     def _step(self, t, x, y, psi, cmd_v, cmd_w, applied=None,
              v_meas=None, psidot_meas=None, passive=None, z=0.0, fwd=None):
@@ -668,13 +653,11 @@ class AdaptiveCore(DrivingControl):
                 if self._glitch_run == 0:
                     self._glitch_since = t
                     self.n_glitch_holds += 1
-                    self.score.count('glitch', t)
                 self._glitch_run += 1
                 if self._glitch_run >= self.policy.odom_glitch_trip \
                         and t - self._glitch_since >= self.policy.odom_glitch_hold:
                     if self.odom_ok:
                         self.n_implausible += 1
-                        self.score.count('implausible', t)
                     self.odom_ok = False
                 if not self.odom_ok:
                     self.pause_learning(t)
@@ -1449,59 +1432,6 @@ class AdaptiveCore(DrivingControl):
                 and consistent
                 and not self.steering_fault)
 
-    def authority(self):
-        """Fraction of the operating speed the vehicle may be commanded.
-
-        1.0 once both fits have earned inversion and are physically a
-        vehicle; Policy.authority_floor while the controller is steering
-        or driving on a prior (not ready, not plausible, or a steering
-        fault); 0.0 outside RUN and while the odometry or the throttle is
-        faulted -- states in which the actuators are already held at zero.
-        """
-        if self.phase != RUN or not self.odom_ok:
-            return 0.0
-        earned = (self.ready_lat and self.ready_lon and self.plausible()
-                  and self.lon_plausible() and not self.steering_fault)
-        return 1.0 if earned else self.policy.authority_floor
-
-    def stopping_distance(self):
-        """How far the car travels from the approach speed before it is at
-        rest: the learned reaction delay at that speed, then coasting on
-        the Coulomb term. The follower's goal tolerance is pushed from it
-        (the typed 0.20 m ended every cusp leg 0.19 m short, 09-02), and
-        leg_end_reachable uses the same number as its miss bound. None
-        until the friction term is identified."""
-        b3 = self.rls_lon.theta[3]
-        v_ap = self.policy.approach_speed_frac * self.v_op
-        if not (v_ap > 0.0 and self.ready_lon and self.lon_plausible()
-                and finite(b3) and b3 < 0.0):
-            return None
-        return (v_ap * (self.lon_bank.delay + self.policy.tau_d)
-                + v_ap * v_ap / (2.0 * -b3))
-
-
-    def stop_horizon(self):
-        """How long a follower should project a command for collisions.
-
-        The learned reaction delay (nothing the controller does reaches the
-        wheels sooner) plus the time the car takes to come to rest from the
-        planning speed on its own friction (b3, the Coulomb term). Friction
-        alone is the conservative choice -- active braking is shorter. None
-        until the friction term is identified (it needs both directions
-        fed), so the follower keeps its own default until then.
-
-        Why: RPP's projection horizon is a typed 1.5 s; at the end of a
-        segment it projects past the cusp into whatever the planner put the
-        cusp next to, and aborts. 08-29 00:08: three such aborts, each a
-        clear-costmap + replan costing 25-30 s, on a car that stops in
-        ~0.35 s from 0.35 m/s (b3 = -0.95 m/s^2).
-        """
-        b3 = self.rls_lon.theta[3]
-        if not (self.ready_lon and self.lon_plausible() and self.v_op > 0.0
-                and finite(b3) and b3 < 0.0):
-            return None
-        return self.lon_bank.delay + self.v_op / (-b3)
-
     def lon_plausible(self):
         """More throttle means more acceleration, or the fit is not a vehicle.
 
@@ -1512,43 +1442,6 @@ class AdaptiveCore(DrivingControl):
         m = self.model
         return lon_sane((m.b0, m.b1, m.b2, m.b3), self.vl_lo, self.vl_hi,
                         self.policy, self.speed_scale, self._breakaway_median())
-
-    def agreement(self):
-        """Do the independent estimators of the throttle plant agree?
-
-        The control law ranks them (probe, then the sane fit, then the
-        prior) and switches silently; their DISAGREEMENT is the earliest
-        sign that one has gone wrong -- every poisoned-model incident of
-        08-28..08-31 would have shown here first. Returns (ok, text):
-        ok is False when a plausible fit and the probe differ by more
-        than the factor-two trust band the divisor grants a measured
-        anchor.
-        """
-        m = self.model
-        pb, eq, brk = self.gain_probe.b0, self.gain_probe.eq(1.0), \
-            self.deadband.raw(1.0)
-        lon_ok = self.ready_lon and self.lon_plausible()
-        parts, ok = [], True
-        if pb and m.b0 > 0.0:
-            ratio = max(pb / m.b0, m.b0 / pb)
-            parts.append(f'b0 probe/fit {pb:.2f}/{m.b0:.2f} ({ratio:.1f}x)')
-            if lon_ok and ratio > 2.0:
-                ok = False
-        if eq is not None and m.b0 > 0.0:
-            ff = -(m.b1 + m.b3) / m.b0
-            parts.append(f'eq probe/fit {eq:.2f}/{ff:.2f}')
-            if self.ready_lon and eq > 0.0 and (ff <= 0.0 or max(eq / ff, ff / eq) > 2.0):
-                ok = False
-        if brk is not None and m.b0 > 0.0 and m.b3 < 0.0:
-            parts.append(f'breakaway/fit {brk:.2f}/{-m.b3 / m.b0:.2f}')
-        trusted = self._lon_feedforward_trusted(1.0, self.v_op)
-        source = ('learned feedforward' if trusted else
-                  'bootstrap: measured equilibrium' if eq is not None else
-                  'bootstrap: probe gain' if pb else 'bootstrap: prior')
-        text = source + (' | ' + ', '.join(parts) if parts else '')
-        if not ok:
-            text += ' | DISAGREE'
-        return ok, text
 
     @property
     def iw(self):

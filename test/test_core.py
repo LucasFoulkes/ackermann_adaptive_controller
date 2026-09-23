@@ -837,7 +837,7 @@ def test_fault_reopens_the_covariance_so_recovery_is_possible():
     shrunk = core.rls_lat.P[0][0]
     assert shrunk < 0.05 * core.policy.p0, shrunk
 
-    core.get_fault_reset()
+    core._reopen_steering_fit()
     assert core.rls_lat.P[0][0] >= core.policy.p0
     # and inflating must not disturb the estimate itself
     assert all(math.isfinite(x) for x in core.rls_lat.theta)
@@ -2163,21 +2163,6 @@ def test_restored_model_is_no_more_gullible_than_a_fresh_one():
     assert fresh.rls_lon.P[0][0] == pytest.approx(p0)
 
 
-def test_stop_horizon_is_delay_plus_friction_stopping_time():
-    core = AdaptiveCore()
-    settle_sense(core, Plant())
-    assert core.stop_horizon() is None                 # nothing identified
-    core.rls_lon.theta = [6.0, 0.02, 0.9, -0.95]       # the 00:08 fit
-    core.rls_lon.count = 500
-    core.qd_lo, core.qd_hi = -0.5, 0.5
-    core.vl_lo, core.vl_hi = -0.6, 0.6
-    core.v_op = 0.35
-    assert core.stop_horizon() == pytest.approx(
-        core.lon_bank.delay + core.v_op / 0.95)
-    core.rls_lon.theta = [6.0, 0.02, 0.9, 0.10]        # friction not found
-    assert core.stop_horizon() is None
-
-
 # -- scale-free: the same code on a different vehicle -----------------------
 #
 # The goal is a controller that is handed (v*, omega*) on ANY car-steered
@@ -2396,7 +2381,6 @@ def test_old_state_file_with_a_polluted_span_does_not_set_the_gates():
     fresh._update_gates()
     assert fresh.v_op == 0.0
     assert fresh.gate_d == pytest.approx(0.166, abs=0.01)   # 10 sigma
-    assert fresh.stop_horizon() is None                    # not yet driven
     assert fresh.ready_lon and fresh.lon_plausible()       # the fit is kept
     # the first Nav2 command sets the scale, and the gates land on the
     # hand-tuned 0.15 within a tick
@@ -2618,26 +2602,6 @@ def test_throttle_integrator_does_not_wind_while_the_slew_or_clamp_shapes_the_wi
 
 
 # -- authority earned by confidence ---------------------------------------------
-
-def test_authority_is_earned_by_a_ready_plausible_model():
-    # the mechanism, on a vehicle that may be slowed (this robot's floor is
-    # 1.0: slowing it puts it in the stall-attraction zone)
-    core = AdaptiveCore(Policy(authority_floor=0.5))
-    plant = Plant()
-    assert core.authority() == 0.0                       # SENSE
-    t = settle_sense(core, plant)
-    floor = core.policy.authority_floor
-    assert core.authority() == floor                     # a prior, not a map
-    _, t = drive(core, plant, _course((0.25, 0.55, 0.35, 0.65), 15, 0.5, 0.12),
-                 120.0, t0=t)
-    assert core.ready_lat and core.ready_lon
-    assert core.authority() == 1.0
-    core.steering_fault = True
-    assert core.authority() == floor
-    core.steering_fault = False
-    core.odom_ok = False
-    assert core.authority() == 0.0                       # actuators at zero anyway
-
 
 # -- 08-29 drive: rotation artefacts must not reach v_op, the banks, the radius --
 
@@ -2922,87 +2886,6 @@ def test_feedback_gain_is_anchored_to_the_last_sane_fit_not_the_prior():
 
 # -- monitors: the score the controller keeps of itself ------------------------
 
-def test_drive_score_scores_a_clean_launch_and_cruise():
-    from ackermann_adaptive_controller.core import DriveScore
-    sc = DriveScore()
-    t = 0.0
-    # from rest, ramp to 0.3 in 1 s, mild 0.34 peak, then hold 0.30 long
-    # enough that the tracking window holds only cruise
-    for i in range(250):
-        t += 0.1
-        v = min(0.34, 0.34 * i / 10) if i < 14 else 0.30
-        sc.observe(t, 0.30, v, False, cmd_min=0.05, gate=0.05, horizon=2.0)
-    assert sc.launches == 1
-    over, reach = sc.last_launch
-    assert over == pytest.approx(0.34 / 0.30, abs=0.02)
-    assert 0.5 < reach < 1.2, reach
-    assert sc.cycles == 0 and sc.stalls == 0
-    assert sc.err_rms is not None and sc.err_rms < 0.02
-    assert 'cycles=0' in sc.summary()['drive_score']
-
-
-def test_drive_score_counts_surge_stall_cycles():
-    from ackermann_adaptive_controller.core import DriveScore
-    sc = DriveScore()
-    t = 0.0
-    # the 01:08 gait: 0.30 command, |v| swinging 0.05 <-> 0.5 every 1.7 s
-    for i in range(170):
-        t += 0.1
-        phase = (i % 17) / 17.0
-        v = 0.05 + 0.45 * math.sin(math.pi * phase)
-        sc.observe(t, 0.30, v, False, cmd_min=0.05, gate=0.05, horizon=2.0)
-    assert 8 <= sc.cycles <= 10, sc.cycles
-    assert sc.per_minute('cycle') >= 3
-    assert sc.err_rel is not None and sc.err_rel > 0.4
-    assert 'cycles=' in sc.summary()['drive_score']
-
-
-def test_drive_score_event_counters_and_rates():
-    from ackermann_adaptive_controller.core import DriveScore
-    sc = DriveScore()
-    for t_hold in (0.0, 10.0, 50.0):
-        sc.count('hold', t_hold)
-    sc.count('deadman', 100.0)
-    sc.observe(100.0, 0.0, 0.0, False, 0.05, 0.05, 2.0)   # prunes at t=100
-    assert sc.events == {'hold': 3, 'deadman': 1}      # totals never prune
-    assert sc.per_minute('hold') == 1          # only the one inside 60 s
-    assert 'deadman=1(1/min)' in sc.summary()['events']
-
-
-def test_score_is_fed_by_every_step_on_the_plant():
-    core = AdaptiveCore()
-    plant = Sticky(breakaway=0.26, b=(5.0, 0.0, -0.35))
-    plant.kinetic = 1.0
-    plant.delay = 0.45
-    t = settle_sense(core, plant)
-    _, t = drive(core, plant, lambda s: (0.30, 0.0), 30.0, t0=t)
-    assert core.score.launches >= 1
-    assert core.score.err_rms is not None
-    # the learned cruise: no surge-stall gait in the last window
-    assert core.score.per_minute('cycle') <= 1
-
-
-def test_agreement_flags_a_fit_the_probe_contradicts():
-    core = AdaptiveCore()
-    settle_sense(core, Plant())
-    ok, text = core.agreement()
-    assert ok and text.startswith('bootstrap: prior'), text
-    for _ in range(core.policy.deadband_evidence):
-        core.gain_probe.gain.add(4.6)
-        core.gain_probe.eq_fwd.add(0.20)
-    ok, text = core.agreement()
-    assert ok and text.startswith('bootstrap: measured equilibrium'), text
-    # a plausible, ready fit that says b0 0.63 against a probe of 4.6
-    core.rls_lon.theta = [0.63, 0.0, 0.0, -0.13]
-    core.rls_lon.count = 10_000
-    core.qd_lo, core.qd_hi = 0.0, 0.5
-    core.vl_lo, core.vl_hi = 0.1, 0.6
-    core.v_op = 0.32
-    assert core.ready_lon and core.lon_plausible()
-    ok, text = core.agreement()
-    assert not ok and 'DISAGREE' in text and '7.3x' in text, text
-
-
 # -- 09-01 21:00 drive: the trim steered wide on every overspeed launch --------
 
 def test_trim_integrates_curvature_error_not_yaw_rate():
@@ -3238,15 +3121,6 @@ def _ahead(plant, along, lateral):
     return (plant.x + along * c - lateral * s, plant.y + along * s + lateral * c)
 
 
-def test_stopping_distance_matches_the_goal_tolerance_push():
-    core, plant = _cruising(seconds=20.0)
-    d = core.stopping_distance()
-    if d is None:                        # friction not yet identified
-        return
-    v_ap = core.policy.approach_speed_frac * core.v_op
-    assert 0.0 < d < 1.0 and d > v_ap * core.lon_bank.delay
-
-
 @pytest.mark.parametrize('direction', [1., -1.])
 @pytest.mark.parametrize('heading', [0., math.pi-.03, -math.pi+.03])
 def test_twist_midpoint_projection_is_symmetric_across_yaw_wrap(direction, heading):
@@ -3257,30 +3131,6 @@ def test_twist_midpoint_projection_is_symmetric_across_yaw_wrap(direction, headi
     out=est.update(10.+dt,chord*math.cos(middle),chord*math.sin(middle),math.atan2(math.sin(heading+dpsi),math.cos(heading+dpsi)))
     assert out[1] == pytest.approx(chord/dt)
     assert out[2] == pytest.approx(dpsi/dt)
-
-
-def test_recorded_wrong_sign_feedforward_reports_disagreement():
-    core = AdaptiveCore()
-    settle_sense(core, Plant())
-    core.rls_lon.theta = [2.208, .324, -.151, -.190]
-    core.rls_lon.count = 7190
-    core.qd_lo, core.qd_hi = -.31, .36
-    core.vl_lo, core.vl_hi = -.74, .77
-    core.v_op = .30
-    for _ in range(core.policy.deadband_evidence):
-        core.gain_probe.eq_fwd.add(.211)
-        core.gain_probe.eq_rev.add(.20)
-        core.deadband.observe(1., .235)
-        core.deadband.observe(-1., .235)
-    assert core.ready_lon
-    # Generic physical validation intentionally tolerates small fit noise.
-    # Diagnostics must still expose a contradiction with measured cruise.
-    assert core.lon_plausible()
-    ok, text = core.agreement()
-    assert not ok and 'DISAGREE' in text and 'bootstrap: measured equilibrium' in text
-    core.rolling = True
-    _, wire = core._run(.3, .3, 0., .1)
-    assert wire >= .20  # measured cruise replaces the opposing fitted output
 
 
 @pytest.mark.parametrize('direction', [1., -1.])

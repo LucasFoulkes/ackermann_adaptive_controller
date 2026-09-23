@@ -27,7 +27,6 @@ def test_recorded_oversized_fit_uses_measured_cruise():
     assert not c._lon_feedforward_trusted(1., .309)
     c._run(.309, .309, 0., .1)
     assert c._ff_wire == pytest.approx(.23)
-    assert 'bootstrap: measured equilibrium' in c.agreement()[1]
 
 
 def test_reverse_fit_is_checked_independently():

@@ -339,18 +339,6 @@ class Policy:
     # Dead-man: no odometry for this many nominal steps stops the actuators.
     odom_timeout_steps: float = 3.0
 
-    # Authority earned by confidence (AdaptiveCore.authority): the fraction
-    # of its operating speed the vehicle may be commanded while the map is
-    # still a prior -- either fit not ready to be inverted, or a steering
-    # fault holding the fallback. Published to Nav2 as a speed limit by
-    # the node. ONE on this robot, deliberately: slower is not safer on a
-    # stiction-dominated car. At 0.5 the 08-29 19:25 drive ran at exactly
-    # 0.16 m/s (0.32 x 50%), inside the stall-attraction zone below
-    # ~0.3 m/s where cruise degenerates into stick-slip (nav2_params.yaml)
-    # -- stuck on 28% of commanded ticks with the wire at the dead band,
-    # 46 stall ticks, "moves in steps". A vehicle without stiction may
-    # lower this; it stays a risk constant, not a vehicle property.
-    authority_floor: float = 1.0
 
     # The follower's approach speed for the last stretch of every leg,
     # pushed to Nav2 as a fraction of the learned operating speed. It was

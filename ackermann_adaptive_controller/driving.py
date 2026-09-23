@@ -277,7 +277,7 @@ class DrivingControl:
             # and if it is dead nothing is lost.
             den = self.prior_a0 if abs(self.prior_a0) > p.den_min else 1.0
             if not self.steering_fault:
-                self.get_fault_reset()
+                self._reopen_steering_fit()
             self.steering_fault = True
         us = clamp(knet / den, -1.0, 1.0)
         # Full steering authority at standstill -- and the THROTTLE waits
@@ -617,7 +617,7 @@ class DrivingControl:
             return 0.0, 0.0
         return us, ud
 
-    def get_fault_reset(self):
+    def _reopen_steering_fit(self):
         """Entering a steering fault: re-open the lateral covariance.
 
         The collapsed gain was learned from thousands of consistent samples,

@@ -28,7 +28,6 @@ from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from geometry_msgs.msg import Twist, TwistStamped
 from nav_msgs.msg import Odometry
-from nav2_msgs.msg import SpeedLimit
 from sensor_msgs.msg import Joy
 from std_msgs.msg import Bool, Float32, Float64MultiArray, MultiArrayDimension
 
@@ -64,7 +63,7 @@ POLICY_PARAMS = (
     'delay_switch_margin', 'validate_lon', 'validate_lat',
     'odom_glitch_margin', 'odom_glitch_trip', 'odom_recover_time',
     'odom_glitch_hold',
-    'authority_floor', 'learn_overspeed_ratio', 'approach_speed_frac',
+    'learn_overspeed_ratio', 'approach_speed_frac',
     'radius_push_margin',
 )
 _DEFAULTS = Policy()
@@ -130,12 +129,6 @@ class AckermannAdaptiveController(Node):
             ('state_file',
              os.path.expanduser('~/.ros/ackermann_adaptive_controller.yaml')),
             ('save_period', 30.0),
-            # Authority earned by confidence -> Nav2. controller_server
-            # subscribes to this topic by default (speed_limit_topic) and
-            # scales its speeds by the percentage; empty disables. The
-            # limit reflects the LEARNING state only (core.authority):
-            # faults that hold the actuators at zero need no limit.
-            ('speed_limit_topic', '/speed_limit'),
         ])
         g = {d.name: d.value for d in p}
 
@@ -167,8 +160,6 @@ class AckermannAdaptiveController(Node):
         self.cmd_w = 0.0
         self.last_cmd_t = None
         self.last_odom_t = None
-        self._deadman_tripped = False
-        self._cmd_timed_out = False
         self.out_steer = 0.0
         self.out_drive = 0.0
 
@@ -183,14 +174,8 @@ class AckermannAdaptiveController(Node):
             DiagnosticArray, '/diagnostics', 1)
         self.pub_radius = self.create_publisher(
             Float32, '~/min_turning_radius', 1)
-        self.pub_stop_horizon = self.create_publisher(Float32, '~/stop_horizon', 1)
         # One row per odometry tick for ros2 bag; field names in the layout.
         self.pub_debug = self.create_publisher(Float64MultiArray, '~/debug', 10)
-        self.speed_limit_topic = str(g['speed_limit_topic'])
-        self.pub_speed_limit = (
-            self.create_publisher(SpeedLimit, self.speed_limit_topic, 1)
-            if self.speed_limit_topic else None)
-        self._speed_limit_sent = None
 
         self.create_subscription(ActuatorState, '/actuators/state', self.on_delivery, 20)
 
@@ -220,7 +205,6 @@ class AckermannAdaptiveController(Node):
 
         self.create_timer(1.0 / PUBLISH_HZ, self.on_publish_tick)
         self.create_timer(1.0, self.on_diagnostics)
-        self.create_timer(1.0, self.on_authority_tick)
         self.create_timer(float(g['radius_push_period']), self.capability.tick)
         self.create_timer(float(g['radius_push_period']), self.surface.tick)
         self.create_timer(float(g['save_period']), self.save_state)
@@ -359,26 +343,13 @@ class AckermannAdaptiveController(Node):
             return
         if not self._odom_fresh() or not self.delivery.fresh(self._now()):
             self.core.pause_learning(self._now())
-            if not self._deadman_tripped:
-                self._deadman_tripped = True
-                self.core.score.count('deadman', self._now())
             self._zero_burst()
             self.out_steer = self.out_drive = 0.0
             return
-        self._deadman_tripped = False
         if not self._cmd_fresh():
-            if not self._cmd_timed_out and self.last_cmd_t is not None \
-                    and (self.cmd_v != 0.0 or self.cmd_w != 0.0):
-                # a command stream that died MID-MOTION (its last message
-                # was still asking for speed) -- not the normal end of a
-                # segment, where the follower stops publishing after a
-                # zero (21 of those per 4 min on the 09-01 drive)
-                self._cmd_timed_out = True
-                self.core.score.count('cmd_timeout', self._now())
             self._zero_burst()
             self.out_steer = self.out_drive = 0.0
             return
-        self._cmd_timed_out = False
         self.pub_steer.publish(Float32(data=float(self.out_steer)))
         self.pub_drive.publish(Float32(data=float(self.out_drive)))
 
@@ -415,28 +386,6 @@ class AckermannAdaptiveController(Node):
         resp.message = 'learner reset; mode PASSIVE; e-stop cleared'
         self.get_logger().info(resp.message)
         return resp
-
-    # -- learned turning radius -> Nav2 -----------------------------------
-
-    def on_authority_tick(self):
-        """Tell Nav2 how fast the map has earned the right to go."""
-        if self.pub_speed_limit is None:
-            return
-        a = self.core.authority()
-        # 0 means "no limit" to Nav2, and the controller's zero-output
-        # faults need none: publish the floor instead, and full when earned.
-        pct = 100.0 * max(a, self.core.policy.authority_floor)
-        m = SpeedLimit()
-        m.header.stamp = self.get_clock().now().to_msg()
-        m.percentage = True
-        m.speed_limit = pct
-        self.pub_speed_limit.publish(m)
-        if self._speed_limit_sent is None or abs(pct-self._speed_limit_sent) >= 0.5:
-            self.get_logger().info(
-                f'authority {pct:.0f}% of Nav2 speed '
-                f'({"earned" if a >= 1.0 else "map is a prior"})')
-        self._speed_limit_sent = pct
-
 
     # -- persistence -------------------------------------------------------
 
@@ -518,119 +467,27 @@ class AckermannAdaptiveController(Node):
         else:
             status.level = DiagnosticStatus.OK
             status.message = 'ACTIVE' if self.active else 'PASSIVE'
-        agree_ok, agree_text = self.core.agreement()
-        if status.level == DiagnosticStatus.OK and not agree_ok:
-            # the estimators of the throttle plant disagree beyond the
-            # trust band: the earliest sign of a poisoned model
-            status.level = DiagnosticStatus.WARN
-            status.message += ' - throttle estimators disagree'
+        c = self.core
+        creep, launch = c.creep_speed(), c.launch_duration()
         pairs = {
-            'phase': self.core.phase,
             'active': str(self.active),
-            'v': f'{self.core.v:.3f}',
-            'psidot': f'{self.core.psidot:.3f}',
-            'dt': f'{self.core.dt:.4f}',
-            'sigma_v': f'{self.core.sigma_v:.4f}',
-            # the learned operating speed every speed-shaped gate is a
-            # fraction of, and the gates it currently sets
-            'v_op': f'{self.core.v_op:.3f}',
-            'gate_d': f'{self.core.gate_d:.3f}',
-            'gate_s': f'{self.core.gate_s:.3f}',
-            # gains per (travel direction x steering side) -- unequal is
-            # real: linkage geometry left/right, caster dynamics fwd/rev
-            'lateral_a': (f'fwd L{m.a0l:.3f} R{m.a0r:.3f}  '
-                          f'rev L{m.a0l_rev:.3f} R{m.a0r_rev:.3f}  '
-                          f'{m.a1:.3f} {m.a2:.3f}'),
-            'longitudinal_b':
-                f'{m.b0:.3f} {m.b1:.3f} {m.b2:.3f} coulomb={m.b3:.3f}',
-            # command-to-response delays, learned (bank winner per axis)
-            'learned_delays':
-                f'lat={self.core.lat_bank.delay:.2f}s '
-                f'lon={self.core.lon_bank.delay:.2f}s',
-            # loop gains derived from those delays (Policy.kp_delay_product)
-            'gains': (f'kp_v={self.core.kp_v:.2f} ki_v={self.core.ki_v:.3f} '
-                      f'ki_w={self.core.ki_w:.3f} '
-                      f'(L_lon={self.core.L_lon:.2f}s L_lat={self.core.L_lat:.2f}s)'),
-            'samples': f'lat={m.n_lat} lon={m.n_lon}',
-            'min_turning_radius':
-                f'{self.core.envelope.min_turning_radius(m):.3f}',
-            'max_curvature': f'{self.core.envelope.max_curvature(m):.3f}',
-            'envelope': ('confirmed' if self.core.envelope.confirmed
-                         else 'extrapolated (derated)'),
-            'envelope_evidence':
-                f'left={len(self.core.envelope.left.vals)} '
-                f'right={len(self.core.envelope.right.vals)}',
-            'breakaway': f'{self.core.breakaway:.3f}',
-            # per-cell steering trims (curvature, 1/m), persisting across legs
-            'trim': ' '.join(f'{k}={v:+.3f}'
-                             for k, v in sorted(self.core.trim_cells().items()))
-                    or 'none',
-            # how well the car is following (DriveScore): tracking error,
-            # launch overshoot, surge-stall cycles, stalls, and the event
-            # counters with per-minute rates
-            **self.core.score.summary(),
-            # which estimator the throttle law is running on, and whether
-            # the independent ones agree (core.agreement)
-            'learning': agree_text,
-            'odom_health': (f'glitch_holds={self.core.n_glitch_holds} '
-                            f'implausible={self.core.n_implausible}'),
-            # direct wire-to-acceleration measurement (GainProbe): the
-            # loop divisor and measured-bootstrap source
-            'gain_probe':
-                f'b0={self.core.gain_probe.b0 or 0.0:.2f} '
-                f'eq_fwd={self.core.gain_probe.eq(1.0) or 0.0:.2f} '
-                f'eq_rev={self.core.gain_probe.eq(-1.0) or 0.0:.2f} '
-                f'samples gain={len(self.core.gain_probe.gain.vals)} '
-                f'eq={len(self.core.gain_probe.eq_fwd.vals)}/'
-                f'{len(self.core.gain_probe.eq_rev.vals)}',
-            # learned throttle dead band: offset applied per direction and
-            # how many starts it rests on (0 until deadband_evidence)
-            'deadband':
-                f'fwd={self.core.deadband.value(1.0):.3f} '
-                f'rev={self.core.deadband.value(-1.0):.3f} '
-                f'starts fwd={len(self.core.deadband.fwd.vals)} '
-                f'rev={len(self.core.deadband.rev.vals)}',
-            # what the learner has actually covered -- and whether that has
-            # earned the model the right to be inverted
-            'ready_lon': str(self.core.ready_lon),
-            'ready_lat': str(self.core.ready_lat),
-            'lon_spans': _spans(self.core.qd_lo, self.core.qd_hi,
-                                self.core.vl_lo, self.core.vl_hi),
-            'lat_span': ('none' if self.core.qs_lo is None else
-                         f'qs {self.core.qs_lo:+.2f}..{self.core.qs_hi:+.2f}'),
-            'blocked': str(self.core.blocked),
-            'odom_plausible': str(self.core.odom_ok),
-            'longitudinal_fit_valid': str(self.core.lon_plausible()),
-            'throttle_validation': getattr(self.core.lon_bank, 'status', 'legacy'),
-            'steering_validation': getattr(self.core.lat_bank, 'status', 'legacy'),
-            'steering_promotions': str(getattr(self.core.lat_bank, 'promotions', 0)),
-            'steering_validation_rejections': str(getattr(self.core.lat_bank, 'rejections', 0)),
-            'steering_candidate_samples': str(self.core.lat_bank.bank[self.core.lat_bank.active].count),
-            'throttle_promotions': str(getattr(self.core.lon_bank, 'promotions', 0)),
-            'throttle_validation_rejections': str(getattr(self.core.lon_bank, 'rejections', 0)),
-            'throttle_candidate': str(self.core.lon_bank.bank[self.core.lon_bank.active].theta),
-            'throttle_candidate_delay': str(self.core.lon_bank.delays[self.core.lon_bank.active]),
-            'throttle_candidate_samples': str(self.core.lon_bank.bank[self.core.lon_bank.active].count),
-            'throttle_validation_samples': str(len(getattr(self.core.lon_bank, 'rows', ()))),
-            'longitudinal_rejected_updates': str(sum(r.rejected for r in self.core.lon_bank.bank)),
-            'learning_settling': str(self.core.now < self.core._learning_after),
-            'surface_creep_speed': ('%.3f' % self.core.creep_speed()) if self.core.creep_speed() is not None else 'unmeasured',
-            'surface_launch_time': ('%.2f' % self.core.launch_duration()) if self.core.launch_duration() is not None else 'unmeasured',
-            'surface_recent_breakaway': 'fwd=%s rev=%s' % tuple(
-                ('%.2f' % v) if v is not None else '-' for v in (self.core.deadband.recent(1.0), self.core.deadband.recent(-1.0))),
-            'surface_limits_confirmed': str({k[1]: round(v, 3) for k, v in self.surface.confirmed.items()}),
-            'input_status': self.health.reason,
+            'phase': c.phase,
+            'speed': f'v={c.v:.3f} v_op={c.v_op:.3f} grade={c.grade:+.3f}',
+            'steering_model': (f'fwd L{m.a0l:.2f} R{m.a0r:.2f} rev L{m.a0l_rev:.2f} '
+                               f'R{m.a0r_rev:.2f} a1={m.a1:+.3f} a2={m.a2:+.2f} n={m.n_lat}'),
+            'throttle_model': f'b0={m.b0:.2f} b1={m.b1:+.3f} b2={m.b2:+.2f} b3={m.b3:+.3f} n={m.n_lon}',
+            'ready': f'lat={c.ready_lat} lon={c.ready_lon and c.lon_plausible()}',
+            'delays': f'lat={c.lat_bank.delay:.2f}s lon={c.lon_bank.delay:.2f}s',
+            'min_turning_radius': f'{c.envelope.min_turning_radius(m):.3f}',
+            'envelope': 'confirmed' if c.envelope.confirmed else 'derated model',
+            'breakaway': f'fwd={c.deadband.value(1.0):.3f} rev={c.deadband.value(-1.0):.3f}',
+            'surface': (f"creep={'%.3f' % creep if creep else '-'} "
+                        f"launch={'%.2f' % launch if launch else '-'}"),
+            'trim': ' '.join(f'{k}={v:+.3f}' for k, v in sorted(c.trim_cells().items())) or 'none',
+            'odometry': (f'{self.health.reason}; plausible={c.odom_ok} '
+                         f'glitch_holds={c.n_glitch_holds} implausible={c.n_implausible}'),
             'actuator_delivery': str(bool(self.delivery.fresh(self._now()))),
-            'steering': ('FAULT - gain collapsed'
-                         if self.core.steering_fault else 'ok'),
-            # servo direction: established from evidence, or still the
-            # declared prior's
-            'steer_sign': ('assumed +' if self.core.steer_sign is None
-                           else f'established {self.core.steer_sign:+.0f}'),
-            'model_plausible': str(self.core.plausible()),
-            'authority': f'{100.0 * self.core.authority():.0f}%',
-            'radius_pushed_to_nav2':
-                str(self.capability.confirmed),
+            'model_plausible': str(c.plausible()),
         }
         status.values = [KeyValue(key=k, value=v) for k, v in pairs.items()]
         arr = DiagnosticArray(status=[status])

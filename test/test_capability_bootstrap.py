@@ -31,7 +31,7 @@ def test_bootstrap_uses_saved_model_not_a_nav2_constant(tmp_path):
 def test_unconfirmed_working_model_updates_nav2_in_both_directions():
     radius=[1.]
     node=NS(core=NS(envelope=NS(confirmed=False,min_turning_radius=lambda _:radius[0]),model=None,
-                   stop_horizon=lambda:None,policy=NS(radius_push_margin=1.2)),
+                   policy=NS(radius_push_margin=1.2)),
             pub_radius=NS(publish=lambda _:None))
     cap=TurningCapability(node,dict(publish_turning_radius=True,
         planner_server='/planner',planner_radius_param='radius',
