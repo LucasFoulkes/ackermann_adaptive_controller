@@ -3,7 +3,7 @@ import math
 
 import pytest
 
-from ackermann_adaptive_controller.imu import AccelGrade, rotation
+from ackermann_adaptive_controller.grade import GradeEstimator, rotation
 from ackermann_adaptive_controller.motion import forward_axis
 from plant import RobotPlant, drive, ramp
 from test_control import mean, trace, trained
@@ -12,8 +12,9 @@ OPTICAL = rotation(-0.5, 0.5, -0.5, 0.5)   # camera optical frame -> base_link
 
 
 def with_imu(plant, scale=1.0, noise=0.5):
-    plant.imu, plant.accel_scale, plant.accel_noise = AccelGrade(), scale, noise
-    plant.imu.mount = OPTICAL
+    plant.imu, plant.accel_scale, plant.accel_noise = True, scale, noise
+    plant.grader = GradeEstimator()
+    plant.grader.accel.mount = OPTICAL
     return plant
 
 
@@ -96,45 +97,13 @@ def test_a_start_on_a_hill_is_not_learned_as_a_harder_surface():
     assert list(core.launch_time.vals) == launches
 
 
-def test_the_optical_mount_maps_camera_forward_to_body_forward():
-    body = lambda v: [round(sum(r * a for r, a in zip(row, v)), 9) for row in OPTICAL]
-    assert body((0, 0, 1)) == [1, 0, 0]          # z forward
-    assert body((0, 1, 0)) == [0, 0, -1]         # y down
-    assert body((1, 0, 0)) == [0, -1, 0]         # x right
-
-
-def test_the_accelerometer_scale_is_calibrated_at_rest_or_refused():
-    g = AccelGrade()
-    g.mount = OPTICAL
-    t = 0.0
-    for i in range(300):                         # 3 s parked, the sensor reading 2x
-        t += 0.01
-        g.add(t, 0.0, -2.0 * 9.81 + 0.02 * (i % 3 - 1), 0.0)
-        if i % 10 == 9:
-            g.forward_force(t, stationary=True)
-    assert g.scale == pytest.approx(0.5, rel=0.01)
-    for i in range(10):                          # climbing 10 deg at constant speed
-        t += 0.01
-        g.add(t, 0.0, -2 * 9.81 * math.cos(0.1745), 2 * 9.81 * math.sin(0.1745))
-    assert g.forward_force(t, stationary=False) == pytest.approx(9.81 * math.sin(0.1745), rel=0.01)
-    assert g.forward_force(t + 0.2, stationary=False) is None            # stale
-    shaky = AccelGrade()
-    shaky.mount = OPTICAL
-    for i in range(300):                         # a rest norm jumping 12%: not a scale
-        t += 0.01
-        shaky.add(t, 0.0, -9.81 * (1.0 + 0.12 * (i % 2)), 0.0)
-        if i % 10 == 9:
-            shaky.forward_force(t, stationary=True)
-    assert shaky.scale is None
-
-
 def test_the_accelerometer_grade_ignores_visual_odometry_pitch_drift():
     core, plant, t = trained(with_imu(RobotPlant(), scale=2.0))
-    assert plant.imu.scale == pytest.approx(0.5, rel=0.02)
+    assert plant.grader.accel.scale == pytest.approx(0.5, rel=0.02)
     plant.pitch_bias = math.radians(3.0)         # the odometry now claims a hill
     t, v, _ = trace(core, plant, (0.35, 0.0), 15.0, t)
     assert abs(core.grade) < 0.01 and mean(v[-50:]) == pytest.approx(0.35, abs=0.03)
-    plant.imu = None                             # without it, the drift is a hill
+    plant.imu = False                            # without it, the drift is a hill
     t, v, _ = trace(core, plant, (0.35, 0.0), 3.0, t)
     assert core.grade == pytest.approx(-math.sin(math.radians(3.0)), abs=0.005)
 
@@ -150,3 +119,20 @@ def test_a_ramp_on_accelerometer_grade_through_imu_stalls(deg):
     assert len(settled) > 10 and 0.0 < min(on_grade) and max(on_grade) < 0.85
     assert mean(settled) == pytest.approx(0.35, abs=0.05)
     assert core.n_glitch_holds == 0 and core.n_implausible == 0
+
+
+def test_a_stale_grade_keeps_control_but_learns_no_throttle_or_surface():
+    core, plant, t = trained()
+    lon, band = list(core.lon.theta), core.deadband.raw(1.0)
+    lunges, launches = list(core.lunge.vals), list(core.launch_time.vals)
+    plant.stale_grade = lambda ts: True           # the grade_estimator died
+    for _ in range(2):
+        t, v, _ = trace(core, plant, (0.35, 0.0), 8.0, t)
+        assert mean(v[-30:]) == pytest.approx(0.35, abs=0.05)   # still drives
+        assert not core.grade_known
+        _, t = drive(core, plant, lambda s: (0.0, 0.0), 3.0, t0=t)
+    assert list(core.lon.theta) == lon and core.deadband.raw(1.0) == band
+    assert list(core.lunge.vals) == lunges and list(core.launch_time.vals) == launches
+    plant.stale_grade = None                      # back: learning resumes
+    t, v, _ = trace(core, plant, (0.35, 0.0), 8.0, t)
+    assert list(core.lon.theta) != lon

@@ -12,6 +12,8 @@ a model that does not describe the robot.
 import math
 import random
 
+from ackermann_adaptive_controller.grade import GradeEstimator
+
 
 class Plant:
     """Bicycle-ish plant with first-order actuators and quadratic drag."""
@@ -36,7 +38,9 @@ class Plant:
     ramp = None       # callable x -> dh/dx: a road that climbs along world x
     pitch_noise = 0.0 # attitude noise on the reported pitch, radians
     pitch_bias = 0.0  # visual-odometry pitch drift, radians
-    imu = None        # an AccelGrade fed from a camera-mounted accelerometer
+    grader = None     # the GradeEstimator the controller's /grade comes from
+    imu = False       # feed it a camera-mounted accelerometer
+    stale_grade = None  # callable t -> True while /grade does not arrive
     accel_scale = 1.0 # accelerometer scale error
     accel_noise = 0.0 # m/s^2 per sample while moving (vibration); 0.04 parked
     imu_gap = None    # callable t -> True while the IMU stream is stalled
@@ -152,25 +156,32 @@ def settle_sense(core, plant, dt=0.1, seconds=3.0):
     for _ in range(n):
         t += dt
         x, y, psi = plant.observe()
-        core.step(t, x, y, psi, 0.0, 0.0)
+        core.step(t, x, y, psi, 0.0, 0.0, grade=0.0)
     return t
 
 
 def drive(core, plant, cmd, seconds, t0=0.0, dt=0.1, substeps=5):
-    """Closed-loop run. ``cmd`` is a callable t -> (v_star, omega_star)."""
+    """Closed-loop run. ``cmd`` is a callable t -> (v_star, omega_star).
+
+    The grade comes from a GradeEstimator on the same odometry sample (the
+    node pairs /odom with the /grade of the same stamp)."""
+    if plant.grader is None:
+        plant.grader = GradeEstimator()
     t = t0
     out = None
     n = int(seconds / dt)
     for _ in range(n):
         cv, cw = cmd(t - t0)
         x, y, z, psi, fwd = plant.observe3()
-        f_x = plant.imu.forward_force(t, core.at_rest) if plant.imu else None
-        out = core.step(t, x, y, psi, cv, cw, z=z, fwd=fwd, f_x=f_x)
+        grade = plant.grader.update(t, x, y, z, psi, fwd)
+        if plant.stale_grade and plant.stale_grade(t):
+            grade = None
+        out = core.step(t, x, y, psi, cv, cw, z=z, fwd=fwd, grade=grade)
         # The Pico holds the command between odometry samples.
         for k in range(substeps):
             plant.step(out.steer, out.drive, dt / substeps)
             ts = t + (k + 1) * dt / substeps
             if plant.imu and not (plant.imu_gap and plant.imu_gap(ts)):
-                plant.imu.add(ts, *plant.accel_sample())
+                plant.grader.add_accel(ts, *plant.accel_sample())
         t += dt
     return out, t

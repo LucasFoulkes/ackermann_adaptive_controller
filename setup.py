@@ -32,6 +32,7 @@ setup(
         'console_scripts': [
             'ackermann_adaptive_controller = '
             'ackermann_adaptive_controller.node:main',
+            'grade_estimator = ackermann_adaptive_controller.grade_estimator:main',
         ],
     },
 )

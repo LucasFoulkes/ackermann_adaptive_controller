@@ -61,15 +61,59 @@ def test_delivery_loss_stops_actuation_and_learning(node):
     assert node.core._learning_after > seen               # learning suspended
 
 
-def test_the_accelerometer_waits_for_its_mount_transform(node):
+def test_odometry_waits_briefly_for_the_grade_of_its_own_stamp(node):
+    from geometry_msgs.msg import Vector3Stamped
+    from nav_msgs.msg import Odometry
+    from ackermann_adaptive_controller.node import _stamp
+    ran = []
+    node._control = lambda m: ran.append((round(_stamp(m), 3), node._grade_at(_stamp(m))))
+
+    def stamped(m, t):
+        m.header.stamp.sec, m.header.stamp.nanosec = int(t), int(round(t % 1 * 1e9))
+        return m
+
+    def grade(t, x):
+        m = stamped(Vector3Stamped(), t)
+        m.vector.x = x
+        node.on_grade(m)
+
+    node.on_odom(stamped(Odometry(), 10.0))   # no /grade ever: run at once, grade unknown
+    assert ran == [(10.0, None)]
+    grade(10.0, 0.5)
+    node.on_odom(stamped(Odometry(), 10.1))   # /grade for 10.1 not here yet: wait for it
+    assert len(ran) == 1
+    grade(10.1, 0.7)
+    assert ran[-1] == (10.1, 0.7)
+    node.on_odom(stamped(Odometry(), 10.2))
+    node._pending = (node._pending[0], 0.0)   # its /grade is late: run on the last one
+    node.on_publish_tick()
+    assert ran[-1] == (10.2, 0.7)
+    node.on_odom(stamped(Odometry(), 11.0))   # the last /grade is 0.9 s old: stale, run now
+    assert ran[-1] == (11.0, None)
+
+
+@pytest.fixture
+def grade_node(monkeypatch):
+    monkeypatch.setenv('ROS_DOMAIN_ID', '175')
+    monkeypatch.setenv('ROS_AUTOMATIC_DISCOVERY_RANGE', 'LOCALHOST')
+    from ackermann_adaptive_controller.grade_estimator import GradeEstimatorNode
+    rclpy.init(args=[])
+    n = GradeEstimatorNode()
+    yield n
+    n.destroy_node()
+    rclpy.shutdown()
+
+
+def test_the_accelerometer_waits_for_its_mount_transform(grade_node):
     from geometry_msgs.msg import TransformStamped
     from sensor_msgs.msg import Imu
+    node = grade_node
     msg = Imu()
     msg.header.frame_id = 'camera_accel_optical_frame'
     msg.header.stamp = node.get_clock().now().to_msg()
     msg.linear_acceleration.y = -9.81
     node.on_accel(msg)
-    assert node.accel.mount is None                     # no TF yet: IMU unused
+    assert node.est.accel.mount is None                 # no TF yet: IMU unused
     tf = TransformStamped()
     tf.header.frame_id, tf.child_frame_id = 'base_link', 'camera_accel_optical_frame'
     tf.transform.rotation.x, tf.transform.rotation.y = -0.5, 0.5
@@ -77,4 +121,19 @@ def test_the_accelerometer_waits_for_its_mount_transform(node):
     node._tf.set_transform_static(tf, 'test')
     node._tf_tried = 0.0
     node.on_accel(msg)
-    assert node.accel.mount is not None and len(node.accel._pending) == 1
+    assert node.est.accel.mount is not None and len(node.est.accel._pending) == 1
+
+
+def test_grade_is_published_with_the_odometry_stamp(grade_node):
+    import math
+    from nav_msgs.msg import Odometry
+    node, got = grade_node, []
+    node.pub = type('P', (), {'publish': lambda _, m: got.append(m)})()
+    pitch = math.radians(-5.0)                          # REP-103: nose up, a climb
+    for i in range(3):
+        m = Odometry()
+        m.header.stamp.sec, m.header.stamp.nanosec = 10, i * 100_000_000
+        m.pose.pose.orientation.y, m.pose.pose.orientation.w = math.sin(pitch / 2), math.cos(pitch / 2)
+        node.on_odom(m)
+    assert [(m.header.stamp.sec, m.header.stamp.nanosec) for m in got] == [(10, 0), (10, 100_000_000), (10, 200_000_000)]
+    assert got[-1].vector.x == pytest.approx(-9.81 * math.sin(math.radians(5.0)), rel=1e-3)
