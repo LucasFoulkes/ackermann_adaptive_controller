@@ -234,6 +234,7 @@ class AckermannAdaptiveController(Node):
                    psidot=out.psidot, grade=c.grade, steer=out.steer,
                    drive=out.drive, qs=c.qs, qd=c.qd, iv=c.iv, iw=c.iw,
                    b0=m.b0, b1=m.b1, b2=m.b2, b3=m.b3, rev_gain=rev[0], rev_offset=rev[1],
+                   lon_delay=c.lon_delay,
                    rolling=float(c.rolling), stalled=float(out.stalled),
                    learning=float(out.learning), overspeed=float(bool(c._overspeed_dir)))
         msg = Float64MultiArray(data=[float(v) for v in row.values()])

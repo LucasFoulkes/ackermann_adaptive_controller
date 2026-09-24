@@ -64,19 +64,35 @@ controller's (it also sizes the controller's launch steering wait).
   lock, per direction and side, accepted only from three separate turns that
   agree with the published model (ratio 0.75-1.25) and with each other.
 - Throttle: vdot - g_along = g * wire + c + b2 * v|v| with its own gain g
-  and offset c per travel direction, on the wire one `lon_delay` ago put
+  and offset c per travel direction, on the wire one throttle delay ago put
   through the same filter as vdot. Forward is an RLS fit of settled forward
   driving. Reverse is a Bayesian fit of reverse driving on a prior that is
   forward's mirror image (g, -c), `REV_PRIOR_SPREAD` of forward's size wide:
-  with no reverse evidence it is the mirror, every consistent reverse sample
-  (rolling, not stuck, wire pushing the way the car moves, launches and lunges
-  included) moves it, weighed down while the wire changes faster than the
-  delay is known, and the prior fades as evidence grows. Reverse feeds
-  forward the wire the posterior predicts minus `FF_CAUTION_Z` sigma (less
-  effort), divides its loop and stuck ride by the upper quantile of its gain,
-  and so is cautious exactly as long as it is uncertain. Fed forward once
-  forward has seen enough varied driving and is physically a car; until then
-  PI trim carries the cruise.
+  with no reverse evidence it is the mirror, every clean moving reverse
+  sample (moving, not blocked, the wire pushing the way the car moves and
+  out of the dead band, launches and lunges included) moves it, and the
+  prior fades as evidence grows. Samples come from moving segments whose
+  filters restart at each segment's start, so the stuck phase never leaks
+  in and a short burst counts for what it holds. Fed forward once forward
+  has seen enough varied driving and is physically a car; until then PI
+  trim carries the cruise.
+- Throttle delay: each of `DELAY_CANDIDATES` (0.05-0.6 s) keeps its own
+  per-direction fit of the same samples and is scored by the predictive
+  density of each sample before its fit sees it, on the residual level
+  actually seen; the delay in use is the best score plus a Gaussian prior
+  (`DELAY_PRIOR_SD`) around the profile's delay, replaced only when another
+  candidate is one nat more probable. Reverse's fit is the chosen
+  candidate's. The loop gains, settling windows and forward's regressor
+  follow the chosen delay.
+- Caution limits overshoot, not effort. The feedforward is the fit's
+  prediction (reverse: the posterior mean): under it a car stalls, and the
+  next start lunges. A start begins under the wire's `FF_CAUTION_Z` sigma
+  lower quantile and rides up (reverse rides up slower by the upper quantile
+  of its gain); the ride stops at the first motion. There the loop takes
+  over from the model, which already holds that motion; a model wire above
+  the breakaway one is approached over a loop dead time stretched by the
+  gain's uncertainty, and a wire below it is used at once (static friction
+  exceeds rolling friction: the breakaway wire only bounds the need).
 - Starts: the wire that broke the car free (slow starts measure it, fast
   starts bound it) sets the launch floor; the last few starts follow the
   current surface. The lunge after breakaway and the time to get moving are the
@@ -85,8 +101,8 @@ controller's (it also sizes the controller's launch steering wait).
   removed from everything learned, so a hill is never learned as bias,
   friction, a harder surface or an odometry glitch.
 
-Delays and actuator time constants are fixed (profile or parameters); loop gains
-follow from them.
+The steering delay and the actuator time constants are fixed (profile or
+parameters); loop gains follow from them and the learned throttle delay.
 
 ## Safety behaviour
 
@@ -109,8 +125,12 @@ version-4 layout, so the previous controller can still load it after a
 rollback: `longitudinal` holds forward exactly and reverse as the offset with
 which forward's gain holds reverse's cruise wire at `v_op`, and `n_lon_dir`
 counts forward and reverse samples (the previous controller mirrors reverse
-below 40). `reverse_evidence` is reverse's information matrix and vector;
-files without it (or with a damaged one) reverse on the prior. Files from
+below 40). `reverse_evidence` is reverse's information matrix and vector at
+the delay in use; `lon_delay` is the learned throttle delay (the next
+start's prior) and `delay_bank` every candidate's evidence and score. Files
+without `delay_bank` start the candidates afresh around their `lon_delay`,
+their reverse evidence kept at that delay; files without reverse evidence
+(or with a damaged one) reverse on the prior. Files from
 versions 1-4 load: old layouts are expanded, unvalidated
 envelope evidence is dropped, and a version-4 throttle training fit is adopted
 if it matches that file's measured cruise wire.

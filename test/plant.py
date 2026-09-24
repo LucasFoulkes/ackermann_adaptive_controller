@@ -40,6 +40,9 @@ class Plant:
     pitch_bias = 0.0  # visual-odometry pitch drift, radians
     rev_drive_scale = 1.0  # throttle gain multiplier for qd < 0 (an ESC's reverse)
     odom_latency = 0.0  # s the reported pose lags the vehicle (VO pipeline)
+    stamped = False   # True: odometry carries its capture stamp and arrives
+                      # odom_latency later; delivered commands are stamped on
+                      # arrival (the robot: VO stamps, the Pico's acknowledgments)
     G = 9.81
 
     def step(self, us, ud, dt):
@@ -131,6 +134,7 @@ class RobotPlant(Plant):
 
     def step(self, us, ud, dt):
         was_still = abs(self.v) < 1e-3
+        pose = (self.x, self.y, self.z, self.psi)
         super().step(us, ud, dt)
         if was_still:
             qd_eff = math.copysign(max(abs(self.qd) - self.deadband, 0.0), self.qd)
@@ -138,6 +142,7 @@ class RobotPlant(Plant):
                 qd_eff *= self.rev_drive_scale
             if abs(self.b0 * qd_eff - self.G * math.sin(self.theta)) <= self.static:
                 self.v = self.accel = 0.0
+                self.x, self.y, self.z, self.psi = pose   # held: it did not creep
 
 
 def ramp(x0, length, deg, blend=0.5):
@@ -156,6 +161,8 @@ def ramp(x0, length, deg, blend=0.5):
 
 def settle_sense(core, plant, dt=0.1, seconds=3.0):
     """Run the stationary SENSE phase to completion. Returns the end time."""
+    if plant.stamped:
+        return drive(core, plant, lambda s: (0.0, 0.0), seconds, t0=dt, dt=dt)[1] - dt
     t = 0.0
     n = int(seconds / dt)
     for _ in range(n):
@@ -174,7 +181,12 @@ def drive(core, plant, cmd, seconds, t0=0.0, dt=0.1, substeps=5):
     for _ in range(n):
         cv, cw = cmd(t - t0)
         x, y, z, psi, fwd = plant.observe3()
-        out = core.step(t, x, y, psi, cv, cw, z=z, fwd=fwd)
+        if plant.stamped:
+            core.external_history = True
+            out = core.step(t - plant.odom_latency, x, y, psi, cv, cw, z=z, fwd=fwd)
+            core.record_command(t, out.steer, out.drive)
+        else:
+            out = core.step(t, x, y, psi, cv, cw, z=z, fwd=fwd)
         # The Pico holds the command between odometry samples.
         for _ in range(substeps):
             plant.step(out.steer, out.drive, dt / substeps)

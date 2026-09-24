@@ -1,4 +1,8 @@
-"""Recursive least squares with parameter bounds and directional forgetting."""
+"""Recursive least squares with parameter bounds and directional forgetting,
+Bayesian regression on a moving prior, and the throttle delay as a Bayesian
+choice among candidates."""
+import math
+
 from .math_utils import finite
 
 
@@ -122,7 +126,7 @@ class PriorRegression:
         for i in range(self.n):
             self.h[i] = lam * self.h[i] + weight * phi[i] * y
             for j in range(self.n):
-                self.J[i][j] = lam * self.J[i][j] + weight * phi[i] * phi[j]
+                self.J[i][j] = lam * self.J[i][j] + weight * (phi[i] * phi[j])   # exactly symmetric
         self.count += 1
         return True
 
@@ -154,6 +158,122 @@ class PriorRegression:
         if ok:
             self.J, self.h, self.count = [[float(x) for x in r] for r in J], [float(x) for x in h], count
         return ok
+
+
+class DelayBank:
+    """The throttle's command-to-response delay, learned by model comparison.
+
+    Each candidate delay d has its own throttle fit per travel direction,
+    y = g u(t - d) + c (``PriorRegression`` around the prior the caller
+    passes), all fed the same samples. A candidate's score is the log
+    predictive density of each sample *before* its fit has seen it (the
+    model evidence, exponentially forgotten like the fits), so a delay that
+    misaligns wire and response scores worse however its fit bends. The
+    delay in use is the best score plus a Gaussian log prior around the
+    profile's delay, replaced only when another candidate is ``SWITCH_NATS``
+    more probable (no chatter between neighbours that fit alike).
+
+    The fits weigh each sample by the model error the caller assumes (``sd``,
+    conservative: it keeps a few samples from swinging them); the scores use
+    the residual actually seen (``mse``, the in-use candidate's a-priori
+    error, forgotten like the rest), so how sharply delays are told apart
+    is itself learned from the driving.
+
+    Samples come from moving segments: target and regressors go through the
+    same first-order filter restarted at each segment's start (``restart``),
+    so the filtered relation is exact from the first moving sample on and
+    nothing from the stuck phase or the other direction leaks in. A short
+    segment carries little filter mass, hence little information: no settling
+    window is needed.
+    """
+
+    SWITCH_NATS = 1.0
+
+    def __init__(self, delays, prior_delay, prior_sd):
+        self.delays = tuple(sorted(set(delays) | {prior_delay}))
+        self.prior_delay, self.prior_sd = prior_delay, prior_sd
+        self.fits = {d: {1.0: PriorRegression(2), -1.0: PriorRegression(2)} for d in self.delays}
+        self.score = {d: 0.0 for d in self.delays}
+        self.mse, self._n = None, 0
+        self.best = prior_delay
+        self.restart()
+
+    def restart(self):
+        """End the moving segment: the filters start from rest."""
+        self._u = {d: 0.0 for d in self.delays}
+        self._one = self._y = self._mass2 = 0.0
+
+    def observe(self, wires, y, direction, alpha, sd, prior, lam):
+        """One moving sample: ``wires`` {delay: the wire then}, ``y`` the
+        acceleration the model explains, ``sd`` its error per sample at
+        steady filtering, ``prior`` (mean, var) of [g, c] this way."""
+        k = 1.0 - alpha
+        for d in self.delays:
+            self._u[d] = k * self._u[d] + alpha * wires[d]
+        self._one = k * self._one + alpha
+        self._y = k * self._y + alpha * y
+        self._mass2 = k * k * self._mass2 + alpha * alpha
+        # Noise of the filtered target: sd at steady state, less early in a
+        # segment; consecutive filtered samples overlap, so each counts as
+        # alpha / 2 of an independent one.
+        mass = self._mass2 * (2.0 - alpha) / alpha          # 1 at steady state
+        var = sd * sd * mass
+        share = 0.5 * alpha
+        seen = (self.mse if self.mse is not None else sd * sd) * mass
+        errors = {}
+        for d in self.delays:
+            fit = self.fits[d][direction]
+            phi = [self._u[d], self._one]
+            post = fit.posterior(*prior)
+            if post is None:
+                return
+            mean, cov = post
+            errors[d] = e = self._y - sum(m * p for m, p in zip(mean, phi))
+            s = max(seen, 1e-6) + sum(phi[i] * cov[i][j] * phi[j] for i in range(2) for j in range(2))
+            self.score[d] = lam * self.score[d] - share * 0.5 * (e * e / s + math.log(2.0 * math.pi * s))
+            fit.update(phi, self._y, share / var, lam)
+        # the residual seen: a running mean, forgotten like the fits
+        self._n += 1
+        e2 = errors[self.best] ** 2 / mass
+        k = max(1.0 / self._n, 1.0 - lam)
+        self.mse = e2 if self.mse is None else self.mse + k * (e2 - self.mse)
+        self._choose()
+
+    def _choose(self):
+        def logpost(d):
+            return self.score[d] - 0.5 * ((d - self.prior_delay) / self.prior_sd) ** 2
+        top = max(self.delays, key=logpost)
+        if logpost(top) - logpost(self.best) > self.SWITCH_NATS:
+            self.best = top
+
+    def rev(self):
+        return self.fits[self.best][-1.0]
+
+    def state(self):
+        return {'delays': list(self.delays), 'score': [self.score[d] for d in self.delays],
+                'mse': self.mse, 'n': self._n,
+                'fwd': [self.fits[d][1.0].state() for d in self.delays],
+                'rev': [self.fits[d][-1.0].state() for d in self.delays]}
+
+    def load(self, d, best):
+        """Restore saved candidates (same grid only); False leaves this bank as it is."""
+        try:
+            ok = (list(d['delays']) == list(self.delays) and len(d['score']) == len(self.delays)
+                  and finite(*d['score']) and len(d['fwd']) == len(d['rev']) == len(self.delays))
+        except (KeyError, TypeError):
+            return False
+        if not ok or best not in self.delays:
+            return False
+        fits = {x: {1.0: PriorRegression(2), -1.0: PriorRegression(2)} for x in self.delays}
+        for i, x in enumerate(self.delays):
+            if not (fits[x][1.0].load(d['fwd'][i]) and fits[x][-1.0].load(d['rev'][i])):
+                return False
+        mse, n = d.get('mse'), d.get('n', 0)
+        self.fits, self.best = fits, best
+        self.score = {x: float(s) for x, s in zip(self.delays, d['score'])}
+        self.mse = float(mse) if finite(mse) and mse > 0.0 else None
+        self._n = n if type(n) is int and n >= 0 else 0
+        return True
 
 
 def _inverse(a):

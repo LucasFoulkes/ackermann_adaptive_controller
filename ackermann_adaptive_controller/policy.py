@@ -15,7 +15,8 @@ class Policy:
     prior_a0: float = 1.25   # curvature per unit steering ~ tan(lock)/wheelbase
     prior_b0: float = 2.0    # acceleration per unit throttle
     # Command-to-response delay (transport plus actuator lag) the regressors
-    # are aligned with; a saved profile's delay overrides these.
+    # are aligned with; a saved profile's delay overrides these. The throttle's
+    # is only the prior: the delay in use is learned (DELAY_CANDIDATES).
     lat_delay: float = 0.45
     lon_delay: float = 0.45
     # Actuator time constants (servo, motor): size settling windows and the
@@ -80,8 +81,10 @@ REV_PRIOR_SPREAD = 0.5   # reverse gain/offset prior: forward's mirror image, on
                          # sigma = this fraction of forward's (a 2x reverse is 2 sigma)
 LON_RESIDUAL_SD = 0.2    # m/s^2, throttle-model error per filter time constant
                          # (delay and lag approximations dominate sensor noise)
-FF_CAUTION_Z = 1.0       # the reverse feedforward is this many sigma of the
-                         # predicted wire below its mean (under-driving is recoverable)
+FF_CAUTION_Z = 1.0       # sigma of reverse's uncertainty a start begins under and
+                         # the loop / effort rise are slowed by
+DELAY_CANDIDATES = (0.05, 0.1, 0.15, 0.2, 0.3, 0.45, 0.6)  # s, throttle delays compared
+DELAY_PRIOR_SD = 0.15    # s, spread of the prior around the profile's throttle delay
 SIGN_EVIDENCE = 20       # substantial-steering samples before the servo sign locks
 SIGN_AGREEMENT = 0.5     # net agreement required (3:1)
 PROMOTE_SAMPLES = 24     # later samples a steering candidate is scored on

@@ -76,9 +76,11 @@ def test_without_reverse_evidence_reverse_is_forwards_mirror_image_held_loosely(
     assert cov[0][0] ** 0.5 == pytest.approx(0.5 * b0)       # prior spread: half of forward's
     mirror = core._cruise_wire(-1.0, CMD)
     assert mirror == pytest.approx(-core._cruise_wire(1.0, -CMD))
-    # fed forward well under the mirror image while that is all it knows
-    assert 0.0 > core._feedforward(-1.0, CMD) > 0.5 * mirror
-    assert core._feedforward(1.0, -CMD) == core._cruise_wire(1.0, -CMD)   # forward: no caution
+    # fed forward as the mirror image (the mean: under it the car stalls);
+    # a start begins well under it while that is all it knows
+    assert core._feedforward(-1.0, CMD) == mirror
+    assert 0.0 > core._cautious_wire(-1.0, CMD) > 0.5 * mirror
+    assert core._cautious_wire(1.0, -CMD) == core._cruise_wire(1.0, -CMD)   # forward: no caution
 
 
 def test_twice_as_strong_reverse_is_safe_at_once_and_learned_within_three_backups():
@@ -93,17 +95,19 @@ def test_twice_as_strong_reverse_is_safe_at_once_and_learned_within_three_backup
         errs.append(err)
         sds.append(core.reverse_fit()[1][0][0])
     assert max(peaks) <= 0.65 and peaks[-1] <= PEAK            # the third backup
-    assert core._cruise_wire(-1.0, CMD) == pytest.approx(truth_wire(plant), rel=0.15)
     assert sds[1] < sds[0]                                   # still narrowing
     assert core.lon.theta == forward                         # reverse never moves forward
     # it now backs up like it drives forward
     t, fpeak, ferr = maneuver(core, plant, t, cmd=-CMD)
     assert errs[-1] <= ferr + 0.05
-    # and holds a longer reverse without a surge-stall cycle
+    # and holds a longer reverse without a surge-stall cycle; the backups
+    # were all launch (one wire, gain and offset trade off along it), the
+    # cruise pins the split
     t, v, _ = trace(core, plant, (CMD, 0.0), 12.0, t)
     moving = v[next(i for i, x in enumerate(v) if x < -0.1):]
     assert max(moving) < -0.05
     assert mean(v[-50:]) == pytest.approx(CMD, abs=0.05)
+    assert core._cruise_wire(-1.0, CMD) == pytest.approx(truth_wire(plant), rel=0.15)
 
 
 def test_as_strong_reverse_is_learned_as_the_mirror_image_it_is():
@@ -141,6 +145,7 @@ def robot_profile_core(delay=0.45):
     donor, _, _ = trained(robot_plant())
     d = donor.state()
     d.pop('reverse_evidence')
+    d.pop('delay_bank')
     d.update(longitudinal=list(REAL_LON), n_lon=5140, v_op=0.3957, lon_delay=delay,
              spans={**d['spans'], **REAL_SPANS})
     core = AdaptiveCore(Policy(launch_effort_limit=0.85))
@@ -160,7 +165,8 @@ def test_the_robots_profile_reverses_on_the_mirror_image_with_caution():
     forward = -(REAL_LON[1] + REAL_LON[3]) / REAL_LON[0]
     assert core._cruise_wire(1.0, 0.375) == pytest.approx(forward, abs=1e-9)   # unchanged
     assert core._cruise_wire(-1.0, CMD) == pytest.approx(-forward, abs=1e-9)
-    assert -forward < core._feedforward(-1.0, CMD) < 0.0
+    assert core._feedforward(-1.0, CMD) == pytest.approx(-forward, abs=1e-9)
+    assert -forward < core._cautious_wire(-1.0, CMD) < 0.0              # where a start begins
     # what a previous controller reads back: the same reverse wire
     b0, b1, b2, b3 = core.state()['longitudinal']
     assert -(b1 - b3) / b0 == pytest.approx(-forward, abs=1e-9)
@@ -220,6 +226,14 @@ def test_reverse_evidence_survives_a_save_and_a_damaged_block_is_the_prior():
     assert again.load_state(saved)
     assert again.reverse_fit()[0] == pytest.approx(core.reverse_fit()[0])
     assert again.state()['reverse_evidence'] == saved['reverse_evidence']
+    assert again.state()['delay_bank'] == saved['delay_bank'] and again.lon_delay == core.lon_delay
+    # a file without the candidates (an older controller's): its reverse
+    # evidence, taken at its delay, is kept
+    older = dict(saved)
+    older.pop('delay_bank')
+    again = AdaptiveCore(Policy(lon_delay=0.6))
+    assert again.load_state(older) and again.state()['reverse_evidence'] == saved['reverse_evidence']
+    saved.pop('delay_bank')
     # the one-gain layout reproduces the reverse cruise wire at the operating speed
     b0, b1, b2, b3 = saved['longitudinal']
     v = -core.v_op
