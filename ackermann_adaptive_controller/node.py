@@ -210,7 +210,7 @@ class AckermannAdaptiveController(Node):
         out = self.core.step(
             t, pose.position.x, pose.position.y, psi, cmd_v, cmd_w,
             v_meas=v_meas, psidot_meas=psidot_meas, passive=not self.active,
-            z=pose.position.z, fwd=forward_axis(q.x, q.y, q.z, q.w))
+            z=pose.position.z, fwd=forward_axis(q.x, q.y, q.z, q.w), latency=now - t)
         self.out_steer, self.out_drive = out.steer, out.drive
         for what, happened in self.core.events:      # what learning settled or re-opened
             self.get_logger().info(f'{what}: {happened}')
@@ -399,6 +399,12 @@ class AckermannAdaptiveController(Node):
             'steering_model': (f'fwd L{m.a0l:.2f} R{m.a0r:.2f} rev L{m.a0l_rev:.2f} '
                                f'R{m.a0r_rev:.2f} a1={m.a1:+.3f} a2={m.a2:+.2f} n={m.n_lat}'),
             'mode': c.mode,
+            'response': (f'steering delay {c.lat_delay:.2f} s, throttle lag {c.throttle.lag:.2f} s, '
+                         f'odometry age {c.odom_latency:.3f} s; acceleration per wire '
+                         + ' '.join(f"{name} {c.throttle.b[d]:.2f}{'' if c.throttle.beliefs[d].settled else '(new)'}"
+                                    if c.throttle.b[d] else f'{name} unknown'
+                                    for name, d in (('fwd', 1.0), ('rev', -1.0)))
+                         + ' ; speed loop kp %.3f ki %.3f' % c.speed_gains(1.0)),
             'hold_fwd': curve(1.0),
             'hold_rev': curve(-1.0),
             'overspeed_trips': str(c.n_overspeed),

@@ -76,6 +76,28 @@ SURPRISE_CLIP = 4.0
 SETTLE_RECENT = 20       # observations checked before settling...
 SETTLE_MEAN_Z2 = 2.0     # ...whose squared errors average under this
 
+# -- response delays and acceleration per wire (dynamics.py) -------------------------
+# Every candidate delay (0-0.8 s) is scored on a rolling record of driving; the
+# one in use changes only when another explains the record DELAY_CLEARLY better
+# (mean squared error). The acceleration per wire is taken once the record is
+# sure of it and then settled (belief.py).
+DELAY_RECORD = 1500      # steering samples (~2.5 min of turning)
+DELAY_MIN_SAMPLES = 300
+DELAY_EVAL_EVERY = 100
+DELAY_CLEARLY = 0.15
+ACCEL_WINDOW = 0.7       # s: speed change across this vs the integral of the push...
+ACCEL_EDGE = 0.2         # ...each end's speed the mean over this much (one-step odometry
+                         # speeds are mostly noise at 15 Hz; a mean is displacement / time)
+ACCEL_STRIDE = 0.25      # s between windows
+ACCEL_RECORD = 600       # windows
+ACCEL_EVAL_EVERY = 20
+ACCEL_MIN_WINDOWS = 60   # before b is used...
+ACCEL_MIN_R2 = 0.3       # ...the windows must be explained this well...
+ACCEL_MAX_REL_SE = 0.1   # ...and b known to this fraction
+ODOM_LATENCY0 = 0.09     # s, odometry age (capture to control) before one is measured
+SIMC_TC = 1.5            # speed loop closed-loop time constant, in loop dead times (SIMC:
+                         # 1 is tight, larger is gentler); with b the loop gains follow from it
+
 # -- throttle: the hold curve ---------------------------------------------------
 # |wire| that holds a speed, per travel direction: w0 + w1*|v| + kg*climb.
 # Learned from windows with no net acceleration: the speed ends where it
@@ -126,6 +148,7 @@ SIGN_AGREEMENT = 0.5     # net agreement required (3:1)
 PROMOTE_SAMPLES = 24     # later samples a steering candidate is scored on
 PROMOTE_CELL_SAMPLES = 8
 PROMOTE_GIVE_UP = 120
+LAT_RESID_SD0 = 0.2          # 1/m, what a fitted steering model misses by, before it is measured
 PROMOTE_MEANINGFUL = 0.10    # a better candidate replaces the published steering model only if some
                              # cell's curvature changes this much: settled until something is off
 STEER_STEADY = 0.10          # a steering sample measures full lock only once the (delayed) command

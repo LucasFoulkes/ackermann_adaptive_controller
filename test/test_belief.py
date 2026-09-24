@@ -56,11 +56,6 @@ def test_a_settled_hold_curve_holds_still_and_notices_new_ground():
     assert any(what == 'hold curve (forward)' and 'stopped 3 times' in msg for what, msg in core.events)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'known limit until the acceleration per wire is learned (phase 2): after a big ground change '
-    'the car creeps and stalls, so no steady window forms and the restarts are from a creep, not '
-    'rest (breakaway unchanged); the curve re-opens but nothing says how far to raise it. The '
-    'committed controller fails this the same way (it never even notices).'))
 def test_new_ground_is_relearned():
     core, plant = AdaptiveCore(), RobotPlant()
     t = settle_sense(core, plant)
@@ -91,6 +86,7 @@ def test_the_steering_model_stays_put_until_the_steering_really_changes():
     plant.a0 *= 0.7                                          # a slipping servo horn
     t = turns(t, 6)
     assert core.lat_pub[0] < 0.85 * learned[0]               # the weaker steering, taken on
+    assert any(what == 'steering model' and 'relearning quickly' in msg for what, msg in core.events)
     assert any(what == 'steering model' and msg.startswith('replaced') for what, msg in core.events)
 
 

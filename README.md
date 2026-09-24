@@ -95,9 +95,8 @@ what was settled.
   A curve settles once it knows the hold wire at `v_op` to `HOLD_CONFIDENT`
   (its confidence is saved); settled windows only check it. Stopping
   `STALL_SURPRISES` times under its own hold wire while motion is wanted
-  also re-opens it (new ground: no steady window can form). Known limit: how
-  far to raise it then is not known until the acceleration per wire is
-  learned; the car creeps meanwhile (`test_new_ground_is_relearned`, xfail).
+  also re-opens it (new ground: no steady window can form), raised to what
+  the stalls say rolling needs (with b) or the latest starts (without).
 - Starts: the median wire that broke the car free from rest, per direction
   (the last few starts follow the current surface). A start begins at
   `DEADBAND_TRUST` of it and ramps until the car moves. The lunge after
@@ -106,8 +105,25 @@ what was settled.
 - Grade: the climb term uses the gravity-leveled odometry pitch, so a hill is
   carried by kg and never learned as the floor.
 
-The steering and throttle delays and the actuator time constants are fixed
-(profile or parameters).
+- Response (`dynamics.py`): how late the steering and the throttle act, and
+  the acceleration per wire b (per travel direction). Every candidate delay
+  (0-0.8 s) is scored on a rolling record of driving -- steering: one line
+  per cell from the command that long ago to the curvature; throttle: over
+  short windows, dv = b * integral(wire) - b*w0 * T - b*w1 * integral(|v|)
+  - gravity, so b does not lean on the hold curve being learned already.
+  The delay in use changes only when another explains the record
+  `DELAY_CLEARLY` better; b is taken once the record is sure of it, then
+  settled like the rest (a run of misses restarts its record). A new
+  steering delay re-opens the steering fit (its samples were aligned to the
+  old one).
+- Speed loop gains: from b and the loop's dead time (throttle lag, measured
+  odometry age, the feedback filter), SIMC for an integrating plant with a
+  closed-loop time `SIMC_TC` dead times; the policy's `kp_v`/`ki_v` until b
+  is known. With b, a stall also says how far the hold curve is off:
+  hold = wire - deceleration / b.
+
+The actuator time constants (`tau_s`, `tau_d`) and the start timings are
+fixed (profile or parameters).
 
 ## Safety behaviour
 
@@ -137,8 +153,9 @@ without `turning` has none measured yet.
   the Nav2 parameter pushing.
 - `policy.py`: ROS-exposed `Policy` (priors, delays, actuator constants, slew,
   launch limits, radius margin) and the module constants.
-- `identification.py` (RLS), `response.py` (model snapshot, full-lock
-  limits, dead band), `nav2_lattice.py` (State Lattice primitives with a left
+- `identification.py` (RLS), `belief.py` (learn, settle, learn again),
+  `dynamics.py` (response delays, acceleration per wire), `response.py`
+  (model snapshot, full-lock limits, dead band), `nav2_lattice.py` (State Lattice primitives with a left
   and a right radius), `motion.py` (3D pose -> speed, yaw rate), `input_health.py`,
   `delivery.py`, `capability_bootstrap.py`, `math_utils.py`.
 

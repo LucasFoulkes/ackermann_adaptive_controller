@@ -30,6 +30,7 @@ from collections import deque
 from dataclasses import dataclass
 
 from .belief import Belief
+from .dynamics import DELAYS, SteeringDelay, ThrottleResponse
 from .identification import RLS
 from .math_utils import finite, clamp, sgn, sane_gain_cells, _span, _load_span
 from .motion import TwistEstimator
@@ -125,18 +126,18 @@ class HoldCurve:
             event = self.belief.observe(z, self.confident(v_op))
         return True, event
 
-    def stalled(self, breakaway):
+    def stalled(self, w0_target):
         """The car came to rest under at least this curve's own hold wire
         while motion was wanted. STALL_SURPRISES of them (no steady window
         between) mean the ground changed too much for any steady window to
-        form: learn again, from at least what the latest starts say rolling
-        needs. Returns True when it re-opened."""
+        form: learn again, from at least ``w0_target`` (what the stalls or
+        the latest starts say rolling needs). Returns True when it re-opened."""
         self.stalls += 1
         if self.stalls < STALL_SURPRISES:
             return False
         self.stalls = 0
-        if breakaway:
-            self.fit.theta[0] = clamp(max(self.fit.theta[0], ROLL_OVER_BREAKAWAY * breakaway), 0.0, 1.0)
+        if finite(w0_target):
+            self.fit.theta[0] = clamp(max(self.fit.theta[0], w0_target), 0.0, 1.0)
         if self.belief.settled:
             self.belief.reopen()
         self._open()
@@ -211,7 +212,20 @@ class AdaptiveCore:
         self.lat_pub = list(self.lat.theta)      # what control inverts
         self.lat_pub_n = 0
         self.events = []                         # (what, what happened), for the node's log
-        self.lat_delay = p.lat_delay
+        # "This is weird" for the published steering model: a run of steady
+        # samples it misses (by what the training fit achieves) re-opens the
+        # training fit, which then catches up in seconds, not minutes.
+        self._lat_surprise = Belief()
+        self._lat_surprise.state = 'settled'
+        self._lat_noise = LAT_RESID_SD0 ** 2
+        self._lat_quiet_until = 0                # lat.count before the detector may fire again
+        self.steer_delay = SteeringDelay(p.lat_delay)
+        self.lat_delay = self.steer_delay.delay  # learned (dynamics.py)
+        self._us_cand = [None] * len(DELAYS)     # steering each candidate delay ago, filtered like psidot
+        self.throttle = ThrottleResponse(p.lon_delay + p.tau_d)
+        self._acc_ticks = deque()                # (t, v, climb, direction, wire each candidate lag ago)
+        self._acc_last = None
+        self.odom_latency = ODOM_LATENCY0
         self.qs_lo = self.qs_hi = None
         self._promo = {}
         self.steer_sign = None
@@ -367,6 +381,18 @@ class AdaptiveCore:
                 return us, ud
         return None
 
+    def _commands_by_delay(self, t):
+        """command_at(t - d) for every candidate delay d, in one pass back."""
+        out = [None] * len(DELAYS)
+        i = 0
+        for stamp, us, ud in reversed(self._cmd_hist):
+            while i < len(DELAYS) and stamp <= t - DELAYS[i]:
+                out[i] = (us, ud)
+                i += 1
+            if i == len(DELAYS):
+                break
+        return out
+
     def pause_learning(self, t):
         """Skip samples straddling a sensor interruption: no steady window or
         steering sample may span it."""
@@ -377,7 +403,7 @@ class AdaptiveCore:
     # -- the step --------------------------------------------------------------------
 
     def step(self, t, x, y, psi, cmd_v, cmd_w, v_meas=None, psidot_meas=None,
-             passive=False, z=0.0, fwd=None):
+             passive=False, z=0.0, fwd=None, latency=None):
         """One odometry sample in, one actuator command out.
 
         ``t`` is the odometry stamp: everything runs on measured time.
@@ -386,6 +412,7 @@ class AdaptiveCore:
         odometry carries one: unlike differenced positions, it is untouched
         when the odometry frame is re-levelled.
         ``passive``: someone else drives; learn from the delivered commands.
+        ``latency``: how old this odometry is on arrival (s), if known.
         """
         if not finite(t, x, y, psi, z) or (fwd is not None and not finite(*fwd)):
             return self._stop_output()
@@ -412,12 +439,19 @@ class AdaptiveCore:
 
         self.now = t
         self.dt = 0.8 * self.dt + 0.2 * dt
+        if finite(latency) and 0.0 <= latency < 1.0:
+            self.odom_latency += 0.02 * (latency - self.odom_latency)
         self._sense_motion(t, v, psidot_raw, dt, cmd_v)
         us_app = (self.command_at(t) or (0.0, 0.0))[0] if self.external_history else self.prev_us
         self.qs += (us_app - self.qs) * (1.0 - math.exp(-dt / self.policy.tau_s))
-        u = self.command_at(t - self.lat_delay)
-        if u is not None:
-            self._us_f = u[0] if self._us_f is None else self._us_f + self.alpha * (u[0] - self._us_f)
+        back = self._commands_by_delay(t)
+        for i, u in enumerate(back):
+            if u is not None:
+                c = self._us_cand[i]
+                self._us_cand[i] = u[0] if c is None else c + self.alpha * (u[0] - c)
+        self._throttle_window(t, v, back)
+        if self._us_cand[DELAYS.index(self.lat_delay)] is not None:
+            self._us_f = self._us_cand[DELAYS.index(self.lat_delay)]
             self._usf_hist.append((t, self._us_f))
             while self._usf_hist and self._usf_hist[0][0] < t - self.policy.tau_s - 2.0 * SENSOR_TAU:
                 self._usf_hist.popleft()
@@ -527,7 +561,7 @@ class AdaptiveCore:
         self._roll_since = self._dir_since = now
         self._roll_dir = d = sgn(self.v_fast) or 1.0
         self._still_since = None
-        u = self.command_at(now - p.lon_delay)
+        u = self.command_at(now - self.throttle.lag)
         from_rest = any(abs(h[1]) < self.still for h in self._hist if h[0] >= now - 1.5)
         if from_rest and u is not None and sgn(u[1]) == d and sgn(v) == d:
             # The flat-ground part: the hold curve's climb term removes the hill.
@@ -543,19 +577,83 @@ class AdaptiveCore:
         d = self._roll_dir
         if not d or abs(cmd_v) <= self.stall_cmd_min or sgn(cmd_v) != d or self.now < self._learning_after:
             return
-        p = self.policy
-        lag = p.lon_delay + p.tau_d
-        stamps = [h[0] for h in self._hist if h[0] >= self.now - STALL_LOOKBACK]
-        wires = [self.command_at(s - lag) for s in stamps]
+        lag = self.throttle.lag
+        recent = [h for h in self._hist if h[0] >= self.now - STALL_LOOKBACK]
+        wires = [self.command_at(h[0] - lag) for h in recent]
         need = self.hold_wire(d, min(abs(cmd_v), self.v_op or abs(cmd_v)), self.climb(d))
         if len(wires) < 3 or any(u is None or u[1] * d < need for u in wires):
             return
         curve = self.hold[d]
-        if curve.stalled(self.breakaway(d)):
+        # Where it should be: with the acceleration per wire known, the car
+        # slowing at a under the wire W says hold = W - a/b at those speeds;
+        # otherwise what the latest starts say rolling needs.
+        b = self.throttle.b.get(d)
+        target = ROLL_OVER_BREAKAWAY * (self.breakaway(d) or 0.0)
+        span = recent[-1][0] - recent[0][0]
+        if b and span > 0.3:
+            pushed = sum(d * u[1] for u in wires) / len(wires)
+            slowing = d * (recent[-1][1] - recent[0][1]) / span
+            mean_v = sum(abs(h[1]) for h in recent) / len(recent)
+            w0, w1, kg = curve.params(0.0)
+            target = pushed - slowing / b - w1 * mean_v - kg * self.climb(d)
+        if curve.stalled(target):
             w0, w1, _ = curve.params(0.0)
             self.events.append((f"hold curve ({'forward' if d > 0 else 'reverse'})",
                                 f'stopped {STALL_SURPRISES} times under its own hold wire; learning again '
                                 f'from {w0:.3f} + {w1:.3f}|v|'))
+
+    def _throttle_window(self, t, v, back):
+        """Every ACCEL_STRIDE while rolling one way with the wire (at every
+        candidate lag) pushing that way: the speed change over the last
+        ACCEL_WINDOW and, per candidate lag, the integral of wire minus the
+        hold curve's wire, for ThrottleResponse."""
+        d = sgn(self.v_fast)
+        if not self.rolling or not d or self.now < self._learning_after or None in back:
+            self._acc_ticks.clear()
+            return
+        if self._acc_ticks and self._acc_ticks[-1][3] != d:
+            self._acc_ticks.clear()
+        dt = t - self._acc_ticks[-1][0] if self._acc_ticks else 0.0
+        self._acc_ticks.append((t, v, self.climb(d), d, [u[1] for u in back], dt))
+        while self._acc_ticks and self._acc_ticks[0][0] < t - ACCEL_WINDOW:
+            self._acc_ticks.popleft()
+        ticks = list(self._acc_ticks)
+        if (len(ticks) < 8 or t - ticks[0][0] < 0.9 * ACCEL_WINDOW
+                or (self._acc_last is not None and t - self._acc_last < ACCEL_STRIDE)):
+            return
+        head = [k for k in ticks[1:] if k[0] <= ticks[0][0] + ACCEL_EDGE]
+        tail = [k for k in ticks if k[0] > t - ACCEL_EDGE]
+        span = lambda seg: sum(k[5] for k in seg)
+        if not head or not tail or span(head) <= 0.0 or span(tail) <= 0.0:
+            return
+        self._acc_last = t
+        v_head = sum(k[1] * k[5] for k in head) / span(head)      # mean speed = displacement / time
+        v_tail = sum(k[1] * k[5] for k in tail) / span(tail)
+        t_head = head[-1][0] - span(head) / 2.0
+        t_tail = t - span(tail) / 2.0
+        wire, speed, climb = [0.0] * len(DELAYS), 0.0, 0.0
+        for (t0, _, _, _, _, _), (t1, v1, c1, _, wires, _) in zip(ticks, ticks[1:]):
+            lo, hi = max(t0, t_head), min(t1, t_tail)
+            if hi <= lo:
+                continue
+            speed += abs(v1) * (hi - lo)
+            climb += c1 * (hi - lo)
+            for i, w in enumerate(wires):
+                if wire[i] is not None:
+                    wire[i] = wire[i] + d * w * (hi - lo) if d * w >= MIN_PUSH else None
+        dv = d * (v_tail - v_head) + GRAVITY * climb          # gravity's part removed
+        for change in self.throttle.add(wire, t_tail - t_head, speed, dv, d):
+            if change[0] == 'lag':
+                self.events.append(('throttle lag', f'{change[1]:.2f} -> {change[2]:.2f} s'))
+            elif change[0] == 'reopened':
+                self.events.append((f"acceleration ({'forward' if change[1] > 0 else 'reverse'})",
+                                    f'{change[2]:.2f} m/s^2 per wire kept missing; learning it again'))
+            else:
+                _, direction, old, new = change
+                kp, ki = self.speed_gains(direction)
+                self.events.append((f"acceleration ({'forward' if direction > 0 else 'reverse'})",
+                                    f"{'%.2f' % old if old else 'unknown'} -> {new:.2f} m/s^2 per wire; "
+                                    f'speed loop kp {kp:.3f} ki {ki:.3f}'))
 
     # -- learning ------------------------------------------------------------------------
 
@@ -580,7 +678,7 @@ class AdaptiveCore:
             return False
         if abs(statistics.median(speeds[-3:]) - statistics.median(speeds[:3])) > HOLD_DV:
             return False
-        lag = p.lon_delay + p.tau_d
+        lag = self.throttle.lag
         wires = [self.command_at(h[0] - lag) for h in window]
         if any(u is None or u[1] * d < MIN_PUSH for u in wires):
             return False                      # coasting, braking, cut, or pushed by hand
@@ -612,6 +710,15 @@ class AdaptiveCore:
         steady = len(recent) >= 3 and max(recent) - min(recent) <= STEER_STEADY
         held = self._held_speed()
         v_k = held if abs(held) > self.gate_s and sgn(held) == sgn(v) else v
+        if None not in self._us_cand:
+            change = self.steer_delay.add(self._us_cand, self.psidot / v_k, v)
+            if change:
+                old, new, e_old, e_new = change
+                self.lat_delay = new
+                self.lat.inflate(P0)                  # its samples were aligned to the old delay
+                self._promo = {}
+                self.events.append(('steering delay', f'{old:.2f} -> {new:.2f} s: the last turns fit '
+                                                      f'{e_old:.3f} -> {e_new:.3f} 1/m rms'))
         return self._learn_steering(self._us_f, self.psidot / v_k, v, v_k, steady)
 
     def _learn_steering(self, qs, kappa, v, v_k, steady=True):
@@ -635,8 +742,15 @@ class AdaptiveCore:
             self._sign_n += 1
             if self._sign_n >= SIGN_EVIDENCE and abs(self._sign_sum) >= SIGN_AGREEMENT * self._sign_abs:
                 self._establish_sign(sgn(self._sign_sum))
+        if (steady and self.lat.count >= self._lat_quiet_until
+                and self._lat_surprise.observe(math.sqrt(e_pub / self._lat_noise)) == 'reopened'):
+            self._lat_surprise.state = 'settled'           # a detector: it keeps watching,
+            self._lat_quiet_until = self.lat.count + PROMOTE_GIVE_UP   # once the fit had its chance
+            self.lat.inflate(P0)
+            self.events.append(('steering model', 'kept missing steady turns; relearning quickly'))
         if not self.lat.update(phi, kappa, self.lam):
             return False
+        self._lat_noise = max(0.98 * self._lat_noise + 0.02 * e_new, 0.02 ** 2)
         self.qs_lo, self.qs_hi = _span(self.qs_lo, self.qs_hi, self.qs)
         cell = max(range(4), key=lambda i: abs(phi[i]))
         if abs(phi[cell]) >= 0.15:
@@ -672,6 +786,7 @@ class AdaptiveCore:
         elif tested and affected <= tested:
             if all(self._promo[c][1] < 0.8 * self._promo[c][2] for c in tested):
                 self.lat_pub, self.lat_pub_n = list(theta), self.lat.count
+                self._lat_quiet_until = self.lat.count + PROMOTE_GIVE_UP
                 gains = ' '.join(f'{g:.2f}' for g in theta[:4])
                 self.events.append(('steering model', f'replaced: it predicted the car {change:.0%} '
                                                       f'off; gains now {gains}, trim {theta[4]:+.3f}'))
@@ -800,9 +915,23 @@ class AdaptiveCore:
         # Moving the requested way: the hold wire plus PI on the speed error.
         self.mode = 'drive'
         err = cmd_v - v
+        kp, ki = self.speed_gains(want)
         if not (self._saturated and sgn(err) == self._saturated):
-            self.iv = clamp(self.iv + p.ki_v * err * dt, -IV_MAX, IV_MAX)
-        return us, want * hold + p.kp_v * err + self.iv
+            self.iv = clamp(self.iv + ki * err * dt, -IV_MAX, IV_MAX)
+        return us, want * hold + kp * err + self.iv
+
+    def speed_gains(self, direction):
+        """Speed loop gains (kp, ki) from what was learned: SIMC for an
+        integrating plant with the acceleration per wire b and the loop's
+        dead time (throttle lag, odometry age, the feedback filter). The
+        policy's until b is sure."""
+        b = self.throttle.b.get(direction)
+        if not b:
+            return self.policy.kp_v, self.policy.ki_v
+        theta = self.throttle.lag + self.odom_latency + V_FB_TAU
+        horizon = (SIMC_TC + 1.0) * theta
+        kp = 1.0 / (b * horizon)
+        return kp, kp / (4.0 * horizon)
 
     def _stall_check(self, cmd_v, t):
         """Reported only: motion wanted, none seen for STALL_TIME."""
@@ -868,6 +997,8 @@ class AdaptiveCore:
             'lateral': list(self.lat_pub),
             'n_lat': int(self.lat_pub_n),
             'lat_delay': self.lat_delay,
+            'response': self.throttle.state(),
+            'odom_latency': self.odom_latency,
             'spans': {'qs': [self.qs_lo, self.qs_hi]},
             'steer_sign': self.steer_sign,
             'trim': self.trim_cells(),
@@ -941,7 +1072,11 @@ class AdaptiveCore:
 
         self.qs_lo, self.qs_hi = qs
         if finite(d.get('lat_delay')) and 0.0 < d['lat_delay'] <= 2.5:
-            self.lat_delay = float(d['lat_delay'])
+            self.steer_delay = SteeringDelay(float(d['lat_delay']))
+            self.lat_delay = self.steer_delay.delay
+        self.throttle.load(d.get('response'))
+        if finite(d.get('odom_latency')) and 0.0 <= d['odom_latency'] < 1.0:
+            self.odom_latency = float(d['odom_latency'])
         for key, win, bound in (('lunge', self.lunge, 5.0), ('launch_time', self.launch_time, 60.0)):
             win.load(d.get(key), 0.0, bound)
         trim = d.get('trim')
