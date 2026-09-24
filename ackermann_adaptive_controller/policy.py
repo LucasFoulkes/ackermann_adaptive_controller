@@ -117,7 +117,10 @@ DEN_MIN_FRAC = 0.04      # steering gain below this x prior is a dead actuator
 SPAN_FLOOR = 0.25        # understeer may reduce the steering gain to this, not erase it
 
 # -- full-lock turning limits ---------------------------------------------------
-LOCK_QS = 0.6            # |steering| from which a settled sample measures the lock
+LOCK_QS = 0.5            # |steering| from which a settled sample measures the lock. From half
+                         # steering |curvature|/|steering| reads 7-10% under full lock (Ackermann
+                         # geometry is convex): a slightly wide, safe radius. At 0.6 the planner's
+                         # arcs never drove this car's tightest cell far enough to measure it.
 LOCK_EVIDENCE = 12       # samples in a cell before its measurement replaces the model's
 RADIUS_FLOOR_RATIO = 0.3
 RADIUS_CEILING_RATIO = 10.0

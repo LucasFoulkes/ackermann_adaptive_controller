@@ -32,6 +32,15 @@ def test_hard_steering_measures_each_cell_on_its_own():
     assert t.min_turning_radius(m, 0.0) == pytest.approx(1 / 1.5)   # the worst cell
 
 
+def test_half_steering_counts_toward_the_lock():
+    """The planner pairs this car's tightest cell (forward left) with a wider
+    one, so its arcs need ~55% steering there; that must still measure it."""
+    t, m = limit_and_model()
+    for _ in range(LOCK_EVIDENCE):
+        t.observe(0.55, 0.55 * 2.3, 0.3)
+    assert t.cells['left'].confirmed and t.lock(m, 'left') == pytest.approx(2.3)
+
+
 def test_gentle_steering_wrong_way_turns_and_one_slip_do_not_count():
     t, m = limit_and_model()
     for _ in range(3 * LOCK_EVIDENCE):
