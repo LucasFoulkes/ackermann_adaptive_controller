@@ -102,6 +102,17 @@ def test_older_layouts_load_and_their_ratio_windows_are_dropped():
     assert core.load_state(legacy) and not core.turning.confirmed
 
 
+def test_a_profile_from_before_the_turning_limits_keeps_everything_else():
+    """The version-5 files the hold-curve controller wrote (2026-09-23) have
+    no 'turning': that is no measurement yet, not a damaged file."""
+    d = trained().state()
+    d.pop('turning')
+    core = AdaptiveCore()
+    assert core.load_state(d)
+    assert core.hold[1.0].count == d['throttle']['fwd']['count'] > 0
+    assert core.lat_pub == d['lateral'] and not core.turning.confirmed
+
+
 def test_a_dead_steering_model_is_never_saved():
     core = AdaptiveCore()
     core.lat_pub = [1.2, 0.01, 1.1, 1.1, 0.0, 0.0]           # one collapsed cell

@@ -801,8 +801,9 @@ class AdaptiveCore:
                 return False
             if 'deadband' in d and not deadband.load(d['deadband']):
                 return False
-            if d['version'] >= 5 and not turning.load(d.get('turning')):
-                return False                  # (older 'envelope' windows were ratios: not carried)
+            if 'turning' in d and not turning.load(d['turning']):
+                return False                  # absent: no lock measured yet (older
+                                              # 'envelope' windows were ratios: not carried)
             qs = _load_span(spans.get('qs'))
         else:
             n_lat = 0
