@@ -90,3 +90,85 @@ class RLS:
         self.P = [[0.5 * (P[i][j] + P[j][i]) for j in range(n)] for i in range(n)]
         self.count += 1
         return True
+
+
+class PriorRegression:
+    """Linear regression y = phi . theta on a Gaussian prior whose mean may
+    move, kept in information form: the evidence (J = sum w phi phi',
+    h = sum w phi y, exponentially forgotten) is stored apart from the prior,
+    so the posterior can be taken around the prior as it is now:
+
+        cov = (diag(1 / var0) + J)^-1,   theta = cov (mean0 / var0 + h)
+
+    Without evidence the posterior is the prior; each sample shifts it by
+    its weight (1 / measurement variance), so the prior fades as evidence
+    accumulates, with no threshold anywhere. The prior itself is never
+    forgotten, which also keeps unexcited directions from winding up.
+    """
+
+    def __init__(self, n):
+        self.n = n
+        self.clear()
+
+    def clear(self):
+        self.J = [[0.0] * self.n for _ in range(self.n)]
+        self.h = [0.0] * self.n
+        self.count = 0
+
+    def update(self, phi, y, weight, lam):
+        """One measurement of variance 1 / weight. Returns True if accepted."""
+        if not finite(y, weight, lam, *phi) or weight <= 0.0 or not 0.0 < lam <= 1.0:
+            return False
+        for i in range(self.n):
+            self.h[i] = lam * self.h[i] + weight * phi[i] * y
+            for j in range(self.n):
+                self.J[i][j] = lam * self.J[i][j] + weight * phi[i] * phi[j]
+        self.count += 1
+        return True
+
+    def posterior(self, mean0, var0):
+        """(mean, covariance) given the prior N(mean0, diag(var0)), or None."""
+        a = [[self.J[i][j] + (1.0 / var0[i] if i == j else 0.0) for j in range(self.n)]
+             for i in range(self.n)]
+        cov = _inverse(a)
+        if cov is None:
+            return None
+        b = [mean0[i] / var0[i] + self.h[i] for i in range(self.n)]
+        return [sum(cov[i][j] * b[j] for j in range(self.n)) for i in range(self.n)], cov
+
+    def state(self):
+        return {'information': [list(r) for r in self.J], 'evidence': list(self.h),
+                'samples': self.count}
+
+    def load(self, d):
+        """Restore saved evidence; anything malformed leaves no evidence."""
+        self.clear()
+        try:
+            J, h, count = d['information'], d['evidence'], d['samples']
+            ok = (len(J) == self.n and all(len(r) == self.n and finite(*r) for r in J)
+                  and len(h) == self.n and finite(*h) and type(count) is int and count >= 0
+                  and all(J[i][i] >= 0.0 and J[i][j] == J[j][i]
+                          for i in range(self.n) for j in range(self.n)))
+        except (KeyError, TypeError):
+            ok = False
+        if ok:
+            self.J, self.h, self.count = [[float(x) for x in r] for r in J], [float(x) for x in h], count
+        return ok
+
+
+def _inverse(a):
+    """Inverse of a small square matrix by Gauss-Jordan, or None if singular."""
+    n = len(a)
+    m = [list(map(float, row)) + [1.0 if i == j else 0.0 for j in range(n)] for i, row in enumerate(a)]
+    for c in range(n):
+        piv = max(range(c, n), key=lambda r: abs(m[r][c]))
+        if not finite(m[piv][c]) or abs(m[piv][c]) < 1e-12:
+            return None
+        m[c], m[piv] = m[piv], m[c]
+        f = m[c][c]
+        m[c] = [x / f for x in m[c]]
+        for r in range(n):
+            if r != c and m[r][c]:
+                g = m[r][c]
+                m[r] = [x - g * y for x, y in zip(m[r], m[c])]
+    return [row[n:] for row in m]

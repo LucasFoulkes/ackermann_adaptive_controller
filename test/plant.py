@@ -134,6 +134,8 @@ class RobotPlant(Plant):
         super().step(us, ud, dt)
         if was_still:
             qd_eff = math.copysign(max(abs(self.qd) - self.deadband, 0.0), self.qd)
+            if qd_eff < 0.0:
+                qd_eff *= self.rev_drive_scale
             if abs(self.b0 * qd_eff - self.G * math.sin(self.theta)) <= self.static:
                 self.v = self.accel = 0.0
 

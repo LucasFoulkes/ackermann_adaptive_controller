@@ -63,14 +63,20 @@ controller's (it also sizes the controller's launch steering wait).
 - Turning envelope: the ratio of achieved to predicted curvature near full
   lock, per direction and side, accepted only from three separate turns that
   agree with the published model (ratio 0.75-1.25) and with each other.
-- Throttle: vdot - g_along = b0 * wire + b1 + b2 * v|v| + b3 * sgn(v), by RLS on
-  the wire one `lon_delay` ago put through the same filter as vdot, with one
-  offset per travel direction (b1 + b3 forward, b1 - b3 reverse): driving one
-  way pins only that way's offset. A direction with under 40 settled samples
-  of its own is fed forward as the mirror image of the other (friction is
-  symmetric), capped at its derated breakaway. It is fed forward once it has
-  seen enough varied driving, is physically a car, and has seen the direction
-  being driven; until then PI trim carries the cruise.
+- Throttle: vdot - g_along = g * wire + c + b2 * v|v| with its own gain g
+  and offset c per travel direction, on the wire one `lon_delay` ago put
+  through the same filter as vdot. Forward is an RLS fit of settled forward
+  driving. Reverse is a Bayesian fit of reverse driving on a prior that is
+  forward's mirror image (g, -c), `REV_PRIOR_SPREAD` of forward's size wide:
+  with no reverse evidence it is the mirror, every consistent reverse sample
+  (rolling, not stuck, wire pushing the way the car moves, launches and lunges
+  included) moves it, weighed down while the wire changes faster than the
+  delay is known, and the prior fades as evidence grows. Reverse feeds
+  forward the wire the posterior predicts minus `FF_CAUTION_Z` sigma (less
+  effort), divides its loop and stuck ride by the upper quantile of its gain,
+  and so is cautious exactly as long as it is uncertain. Fed forward once
+  forward has seen enough varied driving and is physically a car; until then
+  PI trim carries the cruise.
 - Starts: the wire that broke the car free (slow starts measure it, fast
   starts bound it) sets the launch floor; the last few starts follow the
   current surface. The lunge after breakaway and the time to get moving are the
@@ -100,9 +106,12 @@ whatever the model says; trips are counted in `/diagnostics`
 every `save_period` s and at shutdown, never while the steering model is
 implausible (a dead servo must not become permanent). It is written in the
 version-4 layout, so the previous controller can still load it after a
-rollback. `n_lon_dir` counts the throttle evidence per direction; files
-without it are treated as learned going forward (their reverse is mirrored),
-and b1/b3 are saved as fed forward. Files from versions 1-4 load: old layouts are expanded, unvalidated
+rollback: `longitudinal` holds forward exactly and reverse as the offset with
+which forward's gain holds reverse's cruise wire at `v_op`, and `n_lon_dir`
+counts forward and reverse samples (the previous controller mirrors reverse
+below 40). `reverse_evidence` is reverse's information matrix and vector;
+files without it (or with a damaged one) reverse on the prior. Files from
+versions 1-4 load: old layouts are expanded, unvalidated
 envelope evidence is dropped, and a version-4 throttle training fit is adopted
 if it matches that file's measured cruise wire.
 

@@ -11,11 +11,13 @@ same object against a numerical plant.
 
 Models (learned by recursive least squares from delay-aligned commands):
   curvature = qs * a0[cell] + a1 + a2 * qs * v^2   cell = travel dir x steering side
-  vdot - g_along = b0 * qd + b1 + b2 * v|v| + b3 * sgn(v)
-The throttle fit is identified as one offset per travel direction (b1 + b3
-forward, b1 - b3 reverse): a direction without its own evidence is fed
-forward as the mirror image of the other (friction is symmetric), never as
-the split one direction's data cannot pin down.
+  vdot - g_along = g[dir] * qd + c[dir] + b2 * v|v|     dir = travel direction
+Forward (g, c, b2) is fitted by RLS from forward driving. Reverse (g, c) is a
+Bayesian fit of reverse driving on a prior that is forward's mirror image
+(g, -c) with a wide spread: without reverse evidence reverse is the mirror,
+each reverse sample moves it, and the prior fades as evidence grows. The
+reverse feedforward is a conservative quantile of the wire the posterior
+predicts, so it is cautious exactly as long as reverse is uncertain.
 The steering fit is inverted only through a *published* copy that a newer
 fit replaces after predicting later driving better; the throttle fit is
 inverted once it has seen enough varied driving and is physically a car.
@@ -26,7 +28,7 @@ import statistics
 from collections import deque
 from dataclasses import dataclass
 
-from .identification import RLS
+from .identification import RLS, PriorRegression
 from .math_utils import finite, clamp, sgn, sane_gain_cells, _span, _load_span
 from .motion import TwistEstimator
 from .policy import *  # noqa: F401,F403  (the constants are the policy)
@@ -120,15 +122,15 @@ class AdaptiveCore:
                        bounds=[None] * 5 + [(None, 0.0)], absorber=(0, 1, 2, 3))
         self.lat_pub = list(self.lat.theta)      # what control inverts
         self.lat_pub_n = 0
-        # Throttle: [b0, forward offset, b2, reverse offset]. A sample only
-        # touches its own direction's offset (and b2's excess lands there),
-        # so forward driving cannot move the reverse feedforward. Forward-
-        # only data once walked b1 +0.55 / b3 -0.57 while pinning only their
-        # sum, and reverse was fed forward twice too strong (bag 09-23).
-        self.lon = RLS([p.prior_b0, 0.0, 0.0, 0.0], P0, P_MAX,
-                       bounds=[None, None, (None, 0.0), None], absorber=(1, 3),
+        # Throttle, forward: [gain, offset, drag]. Reverse: evidence for its
+        # own [gain, offset] (drag is shared), taken around forward's mirror
+        # image. One sign-blind fit once pinned only b1 + b3 from forward
+        # driving and fed reverse twice too strong (bag 09-23); the car also
+        # reverses harder than it drives forward.
+        self.lon = RLS([p.prior_b0, 0.0, 0.0], P0, P_MAX,
+                       bounds=[None, None, (None, 0.0)], absorber=(1,),
                        valid_theta=lambda th: th[0] > 0.0)
-        self.n_dir = {1.0: 0, -1.0: 0}          # settled samples per travel direction
+        self.rev = PriorRegression(2)
         self.lat_delay, self.lon_delay = p.lat_delay, p.lon_delay
         self.qd_lo = self.qd_hi = self.vl_lo = self.vl_hi = self.qs_lo = self.qs_hi = None
         self._promo = {}                          # steering candidate scoring
@@ -153,6 +155,7 @@ class AdaptiveCore:
         # Delay-aligned commands through the same filter as vdot / psidot, so
         # regressor and target lag alike (a raw regressor under-fits the gain).
         self._us_f = self._ud_f = None
+        self._ud0_f = None     # the same, undelayed: how much the delay matters now
         self._learning_after = float('-inf')
 
         # Odometry plausibility.
@@ -202,22 +205,33 @@ class AdaptiveCore:
                      b0=b[0], b1=b[1], b2=b[2], b3=b[3],
                      n_lat=self.lat_pub_n, n_lon=self.lon.count)
 
-    def _mirrored(self, direction):
-        """Is this direction's offset the other's mirror image (it has no
-        evidence of its own, the other has)?"""
-        return self.n_dir[direction] < LON_DIR_EVIDENCE <= self.n_dir[-direction]
+    def reverse_fit(self):
+        """Reverse ([gain, offset], 2x2 covariance): the posterior of reverse
+        driving on a prior that is forward's mirror image (friction opposes
+        motion either way), one REV_PRIOR_SPREAD of forward's own size wide."""
+        b0, c, _ = self.lon.theta
+        mean = [b0, -c]
+        var = [(REV_PRIOR_SPREAD * b0) ** 2, (REV_PRIOR_SPREAD * max(abs(c), 0.1 * b0)) ** 2]
+        return self.rev.posterior(mean, var) or (mean, [[var[0], 0.0], [0.0, var[1]]])
 
-    def lon_offset(self, direction):
-        """Constant acceleration while moving this way (b1 + b3 * direction)."""
-        i, j = (1, 3) if direction > 0.0 else (3, 1)
-        th = self.lon.theta
-        return -th[j] if self._mirrored(direction) else th[i]
+    def lon_params(self, direction):
+        """(gain, offset, drag) while travelling this way; reverse is the
+        posterior mean."""
+        b0, c, b2 = self.lon.theta
+        if direction < 0.0:
+            (b0, c), _ = self.reverse_fit()
+        return b0, c, b2
 
     @property
     def lon_b(self):
-        """The throttle fit as fed forward, as [b0, b1, b2, b3]."""
-        f, r = self.lon_offset(1.0), self.lon_offset(-1.0)
-        return [self.lon.theta[0], 0.5 * (f + r), self.lon.theta[2], 0.5 * (f - r)]
+        """The throttle fit in the version-4 layout [b0, b1, b2, b3] (one
+        gain): forward exactly; reverse as the offset with which that gain
+        holds reverse's own cruise wire at the operating speed."""
+        b0, cf, b2 = self.lon.theta
+        g, cr, _ = self.lon_params(-1.0)
+        drag = -b2 * self.speed_scale ** 2
+        cr = b0 * (cr + drag) / g - drag if g > 0.0 else -cf
+        return [b0, 0.5 * (cf + cr), b2, 0.5 * (cf - cr)]
 
     @property
     def stall_cmd_min(self):
@@ -242,8 +256,16 @@ class AdaptiveCore:
                 and self.qs_hi - self.qs_lo >= READY_LAT_QS_SPAN)
 
     def lon_plausible(self):
-        return lon_sane(self.lon_b, self.vl_lo, self.vl_hi, self.policy,
+        """Is the forward fit (and so reverse's prior) physically a car?"""
+        b0, c, b2 = self.lon.theta
+        return lon_sane([b0, 0.0, b2, c], self.vl_lo, self.vl_hi, self.policy,
                         self.speed_scale, self.deadband.raw(1.0))
+
+    def reverse_plausible(self):
+        """Is reverse's posterior mean physically a car (judged like forward)?"""
+        g, c, b2 = self.lon_params(-1.0)
+        return lon_sane([g, 0.0, b2, -c], None, self.speed_scale, self.policy,
+                        self.speed_scale, self.deadband.raw(-1.0))
 
     @property
     def lon_trusted(self):
@@ -251,13 +273,14 @@ class AdaptiveCore:
         return self.ready_lon and self.lon_plausible()
 
     def ff_trusted(self, direction):
-        """May the fit's cruise wire be fed forward this way? Only in a
-        direction it has seen driven: from one direction alone the bias and
-        the Coulomb term are one number, and their split is arbitrary."""
+        """May a cruise wire be fed forward this way? Forward once its fit
+        has seen forward driving; reverse whenever its posterior is a car --
+        how much it has seen is in the feedforward's caution."""
         if not direction or not self.lon_trusted:
             return False
-        seen = self.vl_hi if direction > 0.0 else -self.vl_lo
-        return seen >= 0.5 * self.speed_scale
+        if direction < 0.0:
+            return self.reverse_plausible()
+        return self.vl_hi >= 0.5 * self.speed_scale
 
     @property
     def b0_fb(self):
@@ -265,10 +288,20 @@ class AdaptiveCore:
         once trusted, within [1, 3] x prior; before that twice the prior:
         a divisor too small multiplies the loop gain (limit cycles), one too
         large only answers slowly."""
+        return self.gain_fb(1.0)
+
+    def gain_fb(self, direction):
+        """b0_fb for travel this way. Reverse takes the upper quantile of its
+        gain (FF_CAUTION_Z sigma): while reverse is uncertain the loop answers
+        slowly instead of multiplying its gain."""
         p = self.policy
-        if self.lon_trusted:
-            return clamp(self.lon.theta[0], p.prior_b0, 3.0 * p.prior_b0)
-        return 2.0 * p.prior_b0
+        if not self.lon_trusted:
+            return 2.0 * p.prior_b0
+        g = self.lon.theta[0]
+        if direction < 0.0 and self.reverse_plausible():
+            (g, _), cov = self.reverse_fit()
+            g += FF_CAUTION_Z * math.sqrt(max(cov[0][0], 0.0))
+        return clamp(g, p.prior_b0, 3.0 * p.prior_b0)
 
     def gravity_wire(self):
         """Wire that cancels gravity along the track (uphill positive)."""
@@ -405,6 +438,7 @@ class AdaptiveCore:
         self.qd += (ud_app - self.qd) * (1.0 - math.exp(-dt / self.policy.tau_d))
         self._us_f = self._filtered(self._us_f, t - self.lat_delay, 0)
         self._ud_f = self._filtered(self._ud_f, t - self.lon_delay, 1)
+        self._ud0_f = self._filtered(self._ud0_f, t, 1)
         self._update_scale(cmd_v, passive)
         learning = self._learn(v)
         us, ud = self._control(cmd_v, cmd_w, dt)
@@ -479,9 +513,9 @@ class AdaptiveCore:
         """Largest believable propulsive acceleration: full throttle plus
         friction from the fit, bounded so a poisoned fit cannot widen its
         own acceptance gate."""
-        p, b = self.policy, self.lon_b
-        b0 = clamp(b[0], p.prior_b0, 2.0 * p.prior_b0)
-        return ODOM_GLITCH_MARGIN * (b0 + min(abs(min(b[3], 0.0)), p.prior_b0))
+        p, (b0, c, _) = self.policy, self.lon.theta
+        b0 = clamp(b0, p.prior_b0, 2.0 * p.prior_b0)
+        return ODOM_GLITCH_MARGIN * (b0 + min(abs(min(c, 0.0)), p.prior_b0))
 
     def _check_plausible(self, t, v, psidot, dt, cmd_v, cmd_w):
         """Reject physically impossible odometry. One bad stretch holds the
@@ -611,18 +645,14 @@ class AdaptiveCore:
         v_reg = v if abs(v - held) > 3.0 * self.sigma_v else held
         ok = False
         stuck = self._stall_since is not None or self.blocked
-        if (self._settled(self.lon_delay + p.tau_d, self._roll_since) and in_regime and not stuck
-                and abs(self.vdot) < self._a_limit() and abs(v) > self.gate_d):
+        if v < 0.0:
+            ok = self._learn_reverse(v, v_reg, held, stuck)
+        elif (self._settled(self.lon_delay + p.tau_d, self._roll_since) and in_regime and not stuck
+                and abs(self.vdot) < self._a_limit() and v > self.gate_d):
             u = self.command_at(self.now - self.lon_delay)
             if u is not None and abs(u[1]) >= self._dead_wire(sgn(u[1])):
-                d = sgn(v)
-                if not self.n_dir[d] and self.n_dir[-d]:
-                    # First sample this way: start from the mirror image.
-                    self.lon.theta[1 if d > 0.0 else 3] = -self.lon.theta[3 if d > 0.0 else 1]
-                phi = [self._ud_f, float(d > 0.0), v_reg * abs(v_reg), float(d < 0.0)]
-                if self.lon.update(phi, self.vdot, self.lam):
+                if self.lon.update([self._ud_f, 1.0, v_reg * abs(v_reg)], self.vdot, self.lam):
                     ok = True
-                    self.n_dir[d] += 1
                     self.qd_lo, self.qd_hi = _span(self.qd_lo, self.qd_hi, self.qd)
                     self.vl_lo, self.vl_hi = _span(self.vl_lo, self.vl_hi, held)
         if (self._settled(self.lat_delay + p.tau_s, max(self._roll_since or 0.0, self._dir_since or 0.0))
@@ -631,6 +661,35 @@ class AdaptiveCore:
                 v_k = v_reg if abs(v_reg) > self.gate_s and sgn(v_reg) == sgn(v) else v
                 ok = self._learn_steering(self._us_f, self.psidot / v_k, v, v_k) or ok
         return ok
+
+    def _learn_reverse(self, v, v_reg, held, stuck):
+        """Every reverse sample whose regressor is consistent feeds reverse's
+        fit: rolling and not stuck, the delay-aligned wire pushing the way the
+        car moves (a wire against motion is braking, another regime), the
+        acceleration plausible. Launches and lunges count: a backup is
+        mostly transient, and they are the samples that show how hard
+        reverse pushes. The prior, not a settling window, keeps a few
+        samples from swinging the fit; each weighs as one measurement of
+        LON_RESIDUAL_SD per filter time constant (samples closer than that
+        are not independent)."""
+        u = self.command_at(self.now - self.lon_delay)
+        since = max(self._roll_since or 0.0, self._dir_since or 0.0)
+        if (stuck or not self._settled(SENSOR_TAU, since)
+                or v > -self.gate_d or u is None or self._ud_f is None
+                or u[1] >= 0.0 or self._ud_f >= 0.0 or abs(self.vdot) >= self._a_limit()):
+            return False
+        (g, _), _ = self.reverse_fit()
+        # The delay is a fixed guess: while the wire is changing, the
+        # regressor is only known to lie between its undelayed and delayed
+        # values, and that spread (times the gain) is measurement error too.
+        spread = g * ((self._ud0_f if self._ud0_f is not None else self._ud_f) - self._ud_f)
+        var = 2.0 * LON_RESIDUAL_SD ** 2 / self.alpha + spread * spread
+        drag = self.lon.theta[2] * v_reg * abs(v_reg)
+        if not self.rev.update([self._ud_f, 1.0], self.vdot - drag, 1.0 / var, self.lam):
+            return False
+        self.qd_lo, self.qd_hi = _span(self.qd_lo, self.qd_hi, self.qd)
+        self.vl_lo, self.vl_hi = _span(self.vl_lo, self.vl_hi, held)
+        return True
 
     def _dead_wire(self, direction):
         """Wire below which a sample says nothing about the gain: well inside
@@ -735,19 +794,30 @@ class AdaptiveCore:
     def _cruise_wire(self, s_dir, cmd_v):
         """Flat-ground wire that holds cmd_v, from the trusted fit, evaluated
         at the setpoint (not the measurement: that would be undelayed
-        feedback) and inside the speed span it was fitted on. The static
-        part is capped at the breakaway -- the derated one while this
-        direction runs on the mirror image, which is a prior, not a
-        measurement; the clamp is on the sum because the collinear terms
-        can cancel."""
-        b0, _, b2, _ = self.lon.theta
+        feedback) and inside the speed span it was fitted on (reverse: the
+        span driven either way). The static part is capped at the breakaway;
+        the clamp is on the sum because the collinear terms can cancel."""
+        g, c, b2 = self.lon_params(s_dir)
         v_ff = cmd_v if self.vl_lo is None else clamp(cmd_v, self.vl_lo, self.vl_hi)
-        drag = -b2 * v_ff * abs(v_ff) / b0
-        static = self._static_cap(s_dir)
-        if self._mirrored(s_dir) and self.deadband.value(s_dir) > 0.0:
-            static = self.deadband.value(s_dir)
-        cap = static + max(0.0, drag * s_dir)
-        return clamp(-self.lon_offset(s_dir) / b0 + drag, -cap, cap)
+        if s_dir < 0.0 and self.vl_lo is not None:
+            v_ff = max(cmd_v, min(self.vl_lo, -self.vl_hi))
+        drag = -b2 * v_ff * abs(v_ff) / g
+        cap = self._static_cap(s_dir) + max(0.0, drag * s_dir)
+        return clamp(-c / g + drag, -cap, cap)
+
+    def _feedforward(self, s_dir, cmd_v):
+        """The cruise wire fed forward: forward's; in reverse the posterior's
+        predicted wire FF_CAUTION_Z sigma toward less effort (too little is
+        caught by the trim, too much lunges the car). Without reverse
+        evidence that is well under the mirror image; it closes on the mean
+        as reverse driving pins the fit down."""
+        w = self._cruise_wire(s_dir, cmd_v)
+        if s_dir >= 0.0:
+            return w
+        (g, _), cov = self.reverse_fit()
+        dg, dc = -w / g, -1.0 / g                    # d wire / d (gain, offset)
+        var = dg * dg * cov[0][0] + 2.0 * dg * dc * cov[0][1] + dc * dc * cov[1][1]
+        return min(0.0, w + FF_CAUTION_Z * math.sqrt(max(var, 0.0)))
 
     def _reversal(self, v, direction, dt, gff):
         """A request to change direction while moving: brake to rest, wait
@@ -833,7 +903,7 @@ class AdaptiveCore:
         if direction:
             self._cmd_dir = direction
         err = cmd_v - v
-        b0 = self.b0_fb
+        b0 = self.gain_fb(sgn(cmd_v) or sgn(v))
         a_des = clamp(self.kp_v * err, -b0, b0)
         # Conditional integration: no winding into a limit already shaping the wire.
         if not (self._shaped and sgn(err) == self._shaped):
@@ -844,7 +914,7 @@ class AdaptiveCore:
             self.iv = 0.0
         s_dir = sgn(v) if abs(v) > self.gate_d else (sgn(cmd_v) or sgn(v))
         trusted = self.ff_trusted(s_dir)
-        ff = self._cruise_wire(s_dir, cmd_v) if trusted else 0.0
+        ff = self._feedforward(s_dir, cmd_v) if trusted else 0.0
         if trusted != self._lon_trusted and self.rolling and not reversing:
             # Bumpless: a feedforward source change moves into the trim.
             self.iv = clamp(self.iv + (self._ff_wire or 0.0) - ff, -IV_MAX, IV_MAX)
@@ -885,7 +955,7 @@ class AdaptiveCore:
         else:
             seen = db.lowest(direction)
             floor = p.launch_floor if seen is None else min(p.launch_floor, DEADBAND_TRUST * seen)
-        cruise = abs(self._cruise_wire(direction, direction * self.v_op)) if self.ff_trusted(direction) else None
+        cruise = abs(self._feedforward(direction, direction * self.v_op)) if self.ff_trusted(direction) else None
         recent = db.recent(direction)
         if recent is not None:
             # The surface right now: start from the derated recent breakaway,
@@ -896,7 +966,11 @@ class AdaptiveCore:
         stuck = self.now - self._stall_since if self._stall_since is not None else 0.0
         stuck = max(0.0, stuck - (self.lon_delay + p.tau_d))   # give the floor one round trip
         ceiling = p.launch_effort_limit or min(1.0, floor + IV_MAX)
-        floor = min(ceiling, min(floor, ceiling) + LAUNCH_CAP_RATE * stuck)
+        # The ride raises force, not wire, at LAUNCH_CAP_RATE x forward's gain:
+        # a stronger or still uncertain reverse (the loop's gain, its upper
+        # quantile) rides up slower.
+        rate = LAUNCH_CAP_RATE * self.gain_fb(1.0) / self.gain_fb(direction)
+        floor = min(ceiling, min(floor, ceiling) + rate * stuck)
         self._floor_pinned = floor >= ceiling - 1e-9
         uphill = gff * direction              # the floor is flat-ground breakaway
         self._floor, self._floor_dir = max(floor + uphill, 0.0), direction
@@ -1019,12 +1093,15 @@ class AdaptiveCore:
             'lon_validated': lon_ok,       # "longitudinal" is a usable fit
             'lateral': list(self.lat_pub),
             'n_lat': int(self.lat_pub_n),
-            # b1/b3 as fed forward (a mirrored direction saved as its mirror),
-            # so the previous controller also reverses on the symmetric prior.
+            # One gain, reverse as the offset holding reverse's cruise wire:
+            # what the previous controllers can read (this one reads only
+            # b1 + b3 from it, reverse comes from reverse_evidence).
             'longitudinal': self.lon_b if lon_ok else [p.prior_b0, 0.0, 0.0, 0.0],
             'n_lon': int(self.lon.count) if lon_ok else 0,
-            'n_lon_dir': {'fwd': int(self.n_dir[1.0]) if lon_ok else 0,
-                          'rev': int(self.n_dir[-1.0]) if lon_ok else 0},
+            # (the previous controller mirrors reverse until 'rev' reaches 40)
+            'n_lon_dir': {'fwd': int(self.lon.count) if lon_ok else 0,
+                          'rev': int(self.rev.count) if lon_ok else 0},
+            'reverse_evidence': (self.rev if lon_ok else PriorRegression(2)).state(),
             'lat_delay': self.lat_delay,
             'lon_delay': self.lon_delay if lon_ok else p.lon_delay,
             'spans': {'qd': [self.qd_lo, self.qd_hi] if lon_ok else [None, None],
@@ -1081,16 +1158,13 @@ class AdaptiveCore:
         else:
             qd = vl = qs = (None, None)           # v1 evidence was mis-aligned
             n_lat = n_lon = 0
-        # Per-direction throttle evidence. Files without it were learned
-        # almost only going forward: their reverse is the mirror image.
-        n_dir = {1.0: n_lon, -1.0: 0}
-        ev = d.get('n_lon_dir')
-        if isinstance(ev, dict) and all(type(ev.get(k)) is int and ev[k] >= 0 for k in ('fwd', 'rev')):
-            n_dir = {1.0: ev['fwd'], -1.0: ev['rev']}
+        # Reverse evidence; files without it (or with a damaged one) reverse
+        # on the prior, forward's mirror image.
+        rev = PriorRegression(2)
+        rev.load(d.get('reverse_evidence'))
         candidate = self._v4_candidate(d, deadband)
         if candidate is not None:
-            lon, n_lon, qd, vl, seen = candidate
-            n_dir = seen if any(seen.values()) else {1.0: n_lon, -1.0: 0}
+            lon, n_lon, qd, vl = candidate
 
         # Valid: commit.
         self.envelope, self.deadband = envelope, deadband
@@ -1120,20 +1194,18 @@ class AdaptiveCore:
             lon[1] += lon[2] * min(judge, vl[1] or judge) ** 2
             lon[2] = 0.0
         judge_v = self.v_op or max(abs(vl[0] or 0.0), abs(vl[1] or 0.0))
-        self.n_dir = n_dir
-        self.lon.seed([lon[0], lon[1] + lon[3], lon[2], lon[1] - lon[3]], n_lon, P0)
-        for direction, i, j in ((1.0, 1, 3), (-1.0, 3, 1)):
-            if self._mirrored(direction):
-                self.lon.theta[i] = -self.lon.theta[j]
-        if lon_sane(self.lon_b, vl[0], vl[1], p, judge_v, self.deadband.raw(1.0)):
+        self.lon.seed([lon[0], lon[1] + lon[3], lon[2]], n_lon, P0)
+        self.rev = rev
+        if lon_sane([lon[0], 0.0, lon[2], lon[1] + lon[3]], vl[0], vl[1], p, judge_v,
+                    self.deadband.raw(1.0)):
             self.qd_lo, self.qd_hi = qd
             self.vl_lo, self.vl_hi = vl
             lon_delay = d.get('lon_delay')
             if n_lon and finite(lon_delay) and 0.0 < lon_delay <= 2.5:
                 self.lon_delay = float(lon_delay)
         else:
-            self.lon.seed([p.prior_b0, 0.0, 0.0, 0.0], 0, P0)
-            self.n_dir = {1.0: 0, -1.0: 0}
+            self.lon.seed([p.prior_b0, 0.0, 0.0], 0, P0)
+            self.rev = PriorRegression(2)
         for key, win, bound in (('lunge', self.lunge, 5.0), ('launch_time', self.launch_time, 60.0)):
             win.load(d.get(key), 0.0, bound)
         trim = d.get('trim')
@@ -1153,8 +1225,7 @@ class AdaptiveCore:
         scaled up to at least the gain the old controller ran on (2 x prior),
         which keeps every cruise wire it predicts. The file's lon_delay (not
         the candidate's, found with that regressor) is kept.
-        Returns (theta, count, qd_span, vl_span, {direction: evidence}) or None;
-        a direction whose measured wire it matched counts as evidenced."""
+        Returns (theta, count, qd_span, vl_span) or None."""
         c = d.get('lon_candidate')
         if d.get('version') != 4 or d.get('lon_validated') is True or not isinstance(c, dict):
             return None
@@ -1171,7 +1242,6 @@ class AdaptiveCore:
         if v_op is None or not lon_sane(th, vl[0], vl[1], self.policy, v_op, deadband.raw(1.0)):
             return None
         probe = d.get('gain_probe') if isinstance(d.get('gain_probe'), dict) else {}
-        seen = {1.0: 0, -1.0: 0}
         for direction, key in ((1.0, 'eq_fwd'), (-1.0, 'eq_rev')):
             eq = probe.get(key)
             if not (isinstance(eq, list) and len(eq) >= DEADBAND_EVIDENCE and finite(*eq)):
@@ -1180,6 +1250,5 @@ class AdaptiveCore:
             ff = -(th[1] + th[2] * v * abs(v) + th[3] * direction) / th[0] * direction
             if not 0.75 * statistics.median(eq) <= ff <= 1.25 * statistics.median(eq):
                 return None
-            seen[direction] = LON_DIR_EVIDENCE
         k = max(1.0, 2.0 * self.policy.prior_b0 / th[0])
-        return [k * x for x in th], n, qd, vl, seen
+        return [k * x for x in th], n, qd, vl

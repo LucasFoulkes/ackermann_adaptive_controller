@@ -22,16 +22,17 @@ def test_the_robots_saved_profile_loads_with_its_learning_intact():
     assert core.load_state(d)
     assert core.lat_pub == d['lateral'] and core.lat_pub_n == d['n_lat']
     assert core.ready_lat and core.steer_sign == 1.0 and core.lat_delay == 0.45
-    # the version-4 training fit is adopted, scaled to the old loop gain
+    # the version-4 training fit is adopted going forward, scaled to the old loop gain
     cand = d['lon_candidate']['theta']
-    b = core.lon_b
-    assert b[0] == pytest.approx(4.0)
-    assert [x / b[0] for x in b] == pytest.approx([x / cand[0] for x in cand])
-    assert not core._mirrored(-1.0)                          # its reverse wire was measured
+    b0, c, b2 = core.lon.theta
+    assert b0 == pytest.approx(4.0)
+    assert [c / b0, b2 / b0] == pytest.approx([(cand[1] + cand[3]) / cand[0], cand[2] / cand[0]])
     assert core.lon_trusted and core.lon_delay == 0.45
-    # ... and it predicts the cruise wire the old controller measured and drove on
+    # ... and it predicts the cruise wire the old controller measured and drove on,
+    # reverse (no reverse evidence in the file) as its mirror image
     assert core._cruise_wire(1.0, core.v_op) == pytest.approx(0.245, abs=0.03)
     assert core._cruise_wire(-1.0, -core.v_op) == pytest.approx(-0.238, abs=0.03)
+    assert core.reverse_fit()[0] == pytest.approx([b0, -c]) and core.rev.count == 0
     assert core.deadband.raw(1.0) == pytest.approx(0.407, abs=1e-3)
     assert core.creep_speed() and core.launch_duration()
     assert core.trim_cells()['fwd_right'] == pytest.approx(-0.1188, abs=1e-3)
@@ -99,5 +100,5 @@ def test_a_dead_steering_model_or_a_non_vehicle_throttle_is_never_saved():
     core = AdaptiveCore()
     core.lat_pub = [1.2, 0.01, 1.1, 1.1, 0.0, 0.0]           # one collapsed cell
     assert not core.plausible()                             # the node refuses to save it
-    core.lon.theta = [-1.0, 0.5, 0.0, 0.0]                  # throttle slows the car
+    core.lon.theta = [-1.0, 0.5, 0.0]                       # throttle slows the car
     assert core.state()['longitudinal'] == [2.0, 0.0, 0.0, 0.0]

@@ -76,8 +76,12 @@ READY_LON_V_SPAN_FRAC = 0.45
 READY_LAT_SAMPLES = 60
 READY_LAT_QS_SPAN = 0.40
 LEARN_OVERSPEED_RATIO = 1.5   # faster samples are lunges, not the regime
-LON_DIR_EVIDENCE = 40    # settled samples a travel direction needs before its own
-                         # throttle offset is fed forward (else the mirror image)
+REV_PRIOR_SPREAD = 0.5   # reverse gain/offset prior: forward's mirror image, one
+                         # sigma = this fraction of forward's (a 2x reverse is 2 sigma)
+LON_RESIDUAL_SD = 0.2    # m/s^2, throttle-model error per filter time constant
+                         # (delay and lag approximations dominate sensor noise)
+FF_CAUTION_Z = 1.0       # the reverse feedforward is this many sigma of the
+                         # predicted wire below its mean (under-driving is recoverable)
 SIGN_EVIDENCE = 20       # substantial-steering samples before the servo sign locks
 SIGN_AGREEMENT = 0.5     # net agreement required (3:1)
 PROMOTE_SAMPLES = 24     # later samples a steering candidate is scored on

@@ -229,10 +229,11 @@ class AckermannAdaptiveController(Node):
 
     def _publish_debug(self, t, cmd_v, cmd_w, out):
         c, m = self.core, self.core.model
+        rev, _ = c.reverse_fit()
         row = dict(t=t, cmd_v=cmd_v, cmd_w=cmd_w, v=out.v, vdot=c.vdot,
                    psidot=out.psidot, grade=c.grade, steer=out.steer,
                    drive=out.drive, qs=c.qs, qd=c.qd, iv=c.iv, iw=c.iw,
-                   b0=m.b0, b1=m.b1, b2=m.b2, b3=m.b3,
+                   b0=m.b0, b1=m.b1, b2=m.b2, b3=m.b3, rev_gain=rev[0], rev_offset=rev[1],
                    rolling=float(c.rolling), stalled=float(out.stalled),
                    learning=float(out.learning), overspeed=float(bool(c._overspeed_dir)))
         msg = Float64MultiArray(data=[float(v) for v in row.values()])
@@ -391,6 +392,9 @@ class AckermannAdaptiveController(Node):
             status.message = 'ACTIVE' if self.active else 'PASSIVE'
         c = self.core
         creep, launch = c.creep_speed(), c.launch_duration()
+        g, cf, b2 = c.lon.theta
+        (rg, rc), cov = c.reverse_fit()
+        rev_sd = [math.sqrt(max(cov[i][i], 0.0)) for i in (0, 1)]
         pairs = {
             'active': str(self.active),
             'phase': c.phase,
@@ -398,9 +402,9 @@ class AckermannAdaptiveController(Node):
             'grade': f'{GRAVITY * c.grade:+.3f} m/s^2',
             'steering_model': (f'fwd L{m.a0l:.2f} R{m.a0r:.2f} rev L{m.a0l_rev:.2f} '
                                f'R{m.a0r_rev:.2f} a1={m.a1:+.3f} a2={m.a2:+.2f} n={m.n_lat}'),
-            'throttle_model': (f'b0={m.b0:.2f} b1={m.b1:+.3f} b2={m.b2:+.2f} b3={m.b3:+.3f} n={m.n_lon} '
-                               f'fwd={c.n_dir[1.0]} rev={c.n_dir[-1.0]}'
-                               + (' (reverse mirrored)' if c._mirrored(-1.0) else '')),
+            'throttle_model': (f'fwd g={g:.2f} c={cf:+.3f} b2={b2:+.2f} n={c.lon.count} '
+                               f'rev g={rg:.2f}+-{rev_sd[0]:.2f} c={rc:+.3f}+-{rev_sd[1]:.3f} '
+                               f'n={c.rev.count}'),
             'overspeed_trips': str(c.n_overspeed),
             'ready': f'lat={c.ready_lat} lon={c.lon_trusted}',
             'delays': f'lat={c.lat_delay:.2f}s lon={c.lon_delay:.2f}s',
