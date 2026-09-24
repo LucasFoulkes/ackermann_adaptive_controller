@@ -48,7 +48,8 @@ def test_navigation_starts_from_the_models_full_lock_radius():
     assert limits['source'] == 'saved_controller_model'
     # the model's full-lock prediction, no longer derated: 1/1.545 at v_op
     assert limits['controller_radius'] == pytest.approx(0.6471192, rel=1e-5)
-    assert limits['planner_radius'] == pytest.approx(0.6471192 * 1.2, rel=1e-5)
+    assert max(limits['planner_radii']) == pytest.approx(0.6471192 * 1.2, rel=1e-5)
+    assert max(limits['controller_radii'].values()) == pytest.approx(0.6471192, rel=1e-5)
 
 
 def test_a_saved_profile_round_trips():

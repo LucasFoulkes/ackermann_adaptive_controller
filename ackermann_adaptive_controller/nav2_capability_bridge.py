@@ -3,7 +3,8 @@
 # in the LICENSE file or at https://opensource.org/licenses/MIT.
 
 """nav2_capability_bridge: /ackermann_adaptive_controller/capability -> Nav2
-parameters (minimum turning radius; creep-speed and stuck-time floors)."""
+parameters (turning limits per direction and side: the follower's radii and
+the planner's lattice file; creep-speed and stuck-time floors)."""
 
 import rclpy
 from rclpy.executors import ExternalShutdownException
@@ -24,14 +25,15 @@ class Nav2CapabilityBridge(Node):
         p = self.declare_parameters('', [
             ('publish_turning_radius', True),
             ('planner_server', '/planner_server'),
-            ('planner_radius_param', 'GridBased.minimum_turning_radius'),
+            ('planner_lattice_param', 'GridBased.lattice_filepath'),
             ('controller_server', ''),
+            # Prefix: <prefix>_forward_left, _forward_right, _reverse_left, _reverse_right.
             ('controller_radius_param', ''),
             ('radius_rel_change', 0.10),
             ('radius_abs_change', 0.05),
             ('radius_push_period', 5.0),
             ('radius_filter_alpha', 0.25),
-            # The planner is quoted the learned radius times this. Keep it equal
+            # The planner is quoted the learned radii times this. Keep it equal
             # to the controller's radius_push_margin (its launch steering wait
             # and capability_bootstrap use the same band).
             ('radius_push_margin', 1.2),
@@ -51,7 +53,7 @@ class Nav2CapabilityBridge(Node):
         self.create_subscription(VehicleCapability, CAPABILITY_TOPIC, self.on_capability, latched)
         self.create_timer(float(g['radius_push_period']), self.tick)
         self.get_logger().info(
-            f'{CAPABILITY_TOPIC} -> {[t for t in self.turning.targets]} '
+            f'{CAPABILITY_TOPIC} -> {sorted(self.turning.follower.values())} {self.turning.planner} '
             f"surface={'on' if self.surface.enabled else 'off'}")
 
     def on_capability(self, msg):
@@ -61,7 +63,8 @@ class Nav2CapabilityBridge(Node):
         m = self.latest
         if m is None:
             return
-        self.turning.tick(float(m.min_turning_radius))
+        self.turning.tick({side: float(getattr(m, f'min_turning_radius_{side}'))
+                           for side in self.turning.SIDES})
         self.surface.tick(float(m.creep_speed), float(m.launch_time))
 
 

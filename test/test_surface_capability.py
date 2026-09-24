@@ -52,7 +52,7 @@ def pusher(creep=None, launch=None, v_op=0.31):
         make_client=lambda *_: FakeParameterClient(calls))
     cap.core = NS(creep_speed=lambda: creep, launch_duration=lambda: launch, v_op=v_op,
                   policy=NS(tau_d=0.2, lon_delay=0.45), model=None,
-                  turning=NS(confirmed=False, min_turning_radius=lambda _: 1.0))
+                  turning=NS(confirmed=False, min_turning_radius=lambda _: 1.0, side_radii=lambda _: {}))
     return cap, calls
 
 
@@ -109,9 +109,10 @@ def test_long_launches_never_push_the_stuck_window_past_the_movement_window():
 
 def test_capability_reports_unknown_as_zero_and_caps_creep_at_the_operating_speed():
     core = NS(creep_speed=lambda: None, launch_duration=lambda: None, v_op=0.0,
-              policy=NS(tau_d=0.2, lon_delay=0.45), model=None, turning=NS(confirmed=True, min_turning_radius=lambda _: 0.9))
-    assert AdaptiveCore.capability(core) == dict(min_turning_radius=0.9, turning_confirmed=True,
-                                                 creep_speed=0.0, launch_time=0.0)
+              policy=NS(tau_d=0.2, lon_delay=0.45), model=None, turning=NS(
+                  confirmed=True, min_turning_radius=lambda _: 0.9, side_radii=lambda _: dict(forward_left=0.6)))
+    assert AdaptiveCore.capability(core) == dict(min_turning_radius=0.9, min_turning_radius_forward_left=0.6,
+                                                 turning_confirmed=True, creep_speed=0.0, launch_time=0.0)
     core.creep_speed, core.launch_duration = (lambda: 0.45), (lambda: 3.0)
     assert AdaptiveCore.capability(core)['creep_speed'] == 0.0     # no operating speed yet
     core.v_op = 0.31

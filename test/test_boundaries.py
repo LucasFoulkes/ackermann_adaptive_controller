@@ -64,10 +64,10 @@ def test_failed_radius_set_retries_same_value_then_confirms():
     from ackermann_adaptive_controller.nav2_capability import TurningCapability
     calls=[]
     n=NS(get_logger=lambda:NS(info=lambda *_:None,warn=lambda *_:None))
-    cap=TurningCapability(n,dict(publish_turning_radius=True,planner_server='/planner',planner_radius_param='radius',
-        controller_server='',controller_radius_param='',radius_filter_alpha=.25,radius_rel_change=.1,radius_abs_change=.05,
-        radius_push_margin=1.2),make_client=lambda *_:FakeParameterClient(calls))
-    target=('/planner','radius')
+    cap=TurningCapability(n,dict(publish_turning_radius=True,planner_server='',planner_lattice_param='',
+        controller_server='/controller',controller_radius_param='radius',radius_filter_alpha=.25,radius_rel_change=.1,
+        radius_abs_change=.05,radius_push_margin=1.2),make_client=lambda *_:FakeParameterClient(calls))
+    target=('/controller','radius_forward_left')
     cap._send(target,.9);assert target not in cap.confirmed
     calls[-1][1].set_result(NS(results=[NS(successful=False,reason='configuring')]))
     cap._send(target,.9);assert len(calls)==2
@@ -101,33 +101,37 @@ def test_radius_poll_reads_without_rebuilding_and_detects_reset():
     from ackermann_adaptive_controller.nav2_capability import TurningCapability
     calls=[]
     n=NS(get_logger=lambda:NS(info=lambda *_:None,warn=lambda *_:None))
-    cap=TurningCapability(n,dict(publish_turning_radius=True,planner_server='/planner',planner_radius_param='radius',
-        controller_server='',controller_radius_param='',radius_filter_alpha=.25,radius_rel_change=.1,radius_abs_change=.05,
-        radius_push_margin=1.),make_client=lambda *_:FakeParameterClient(calls))
-    target=('/planner','radius')
-    cap.confirmed[target]=1.;cap.confirmed_at[target]=0.
-    cap.tick(1.)
-    assert calls[-1][0].names==['radius']
+    cap=TurningCapability(n,dict(publish_turning_radius=True,planner_server='',planner_lattice_param='',
+        controller_server='/controller',controller_radius_param='radius',radius_filter_alpha=.25,radius_rel_change=.1,
+        radius_abs_change=.05,radius_push_margin=1.),make_client=lambda *_:FakeParameterClient(calls))
+    r=1.;radii=dict(forward_left=r,forward_right=r,reverse_left=r,reverse_right=r)
+    for side in radii:
+        cap.confirmed[('/controller','radius_'+side)]=1.;cap.confirmed_at[('/controller','radius_'+side)]=float('inf')
+    target=('/controller','radius_forward_left')
+    cap.confirmed_at[target]=0.
+    cap.tick(radii)
+    assert calls[-1][0].names==['radius_forward_left']
     calls[-1][1].set_result(NS(values=[NS(type=3,double_value=1.)]))
-    cap.tick(1.);assert len(calls)==1
+    cap.tick(radii);assert len(calls)==1
     # A lifecycle reconfigure restoring another value must get corrected.
-    cap.confirmed_at[target]=0.;cap.tick(1.)
+    cap.confirmed_at[target]=0.;cap.tick(radii)
     calls[-1][1].set_result(NS(values=[NS(type=3,double_value=.5)]))
-    cap.tick(1.);assert calls[-1][0].parameters[0].value.double_value==1.
+    cap.tick(radii);assert calls[-1][0].parameters[0].value.double_value==1.
     calls[-1][1].set_result(NS(results=[NS(successful=True)]))
-    cap.tick(1.);assert len(calls)==3
+    cap.tick(radii);assert len(calls)==3
 
 
-def test_follower_gets_physical_radius_and_planner_gets_margin():
+def test_follower_gets_each_sides_physical_radius():
     from ackermann_adaptive_controller.nav2_capability import TurningCapability
     sent=[]
     cap=TurningCapability(NS(),dict(publish_turning_radius=True,
-        planner_server='/planner',planner_radius_param='radius',
+        planner_server='',planner_lattice_param='',
         controller_server='/controller',controller_radius_param='radius',
         radius_filter_alpha=.25,radius_rel_change=.1,radius_abs_change=.05,radius_push_margin=1.2))
     cap._send=lambda target,value,*_:sent.append((target,value))
-    cap.tick(.8)
-    assert sent==[(('/planner','radius'),pytest.approx(.96)),(('/controller','radius'),pytest.approx(.8))]
+    cap.tick(dict(forward_left=.5,forward_right=.9,reverse_left=.7,reverse_right=.8))
+    assert dict(sent)=={('/controller','radius_forward_left'):.5,('/controller','radius_forward_right'):.9,
+                        ('/controller','radius_reverse_left'):.7,('/controller','radius_reverse_right'):.8}
 
 
 def test_model_save_is_atomic_and_round_trips(tmp_path):

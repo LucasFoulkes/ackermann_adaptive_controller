@@ -87,6 +87,9 @@ def test_capability_is_published_latched_and_on_change(node):
     node.publish_capability(only_if_changed=True)             # nothing changed
     assert len(got) == 1
     assert got[0].min_turning_radius > 0.0 and not got[0].turning_confirmed
+    sides = [got[0].min_turning_radius_forward_left, got[0].min_turning_radius_forward_right,
+             got[0].min_turning_radius_reverse_left, got[0].min_turning_radius_reverse_right]
+    assert min(sides) > 0.0 and max(sides) == pytest.approx(got[0].min_turning_radius, rel=1e-6)
     assert got[0].creep_speed == 0.0 and got[0].launch_time == 0.0   # a fresh car: unknown
     node.core.lunge.vals.extend([0.2] * 10)
     node.core.v_op = 0.3
@@ -103,13 +106,16 @@ def test_the_bridge_starts_with_the_nav2_parameters(monkeypatch):
                      '-p', 'controller_radius_param:=FollowPath.minimum_turning_radius'])
     try:
         n = Nav2CapabilityBridge()
-        assert n.turning.targets == [('/planner_server', 'GridBased.minimum_turning_radius'),
-                                     ('/controller_server', 'FollowPath.minimum_turning_radius')]
+        assert n.turning.planner == ('/planner_server', 'GridBased.lattice_filepath')
+        assert n.turning.follower['reverse_left'] == ('/controller_server',
+                                                      'FollowPath.minimum_turning_radius_reverse_left')
         assert n.turning.margin == 1.2 and n.surface.enabled
         n.tick()                                               # nothing learned yet: nothing sent
-        n.on_capability(VehicleCapability(min_turning_radius=0.8))
+        n.on_capability(VehicleCapability(min_turning_radius=0.8, min_turning_radius_forward_left=0.5,
+                                          min_turning_radius_forward_right=0.8, min_turning_radius_reverse_left=0.6,
+                                          min_turning_radius_reverse_right=0.7))
         n.tick()                                               # no Nav2 servers: waits, no crash
-        assert n.turning.filtered == pytest.approx(0.8) and not n.turning.confirmed
+        assert n.turning.filtered['forward_left'] == pytest.approx(0.5) and not n.turning.confirmed
         n.destroy_node()
     finally:
         rclpy.shutdown()

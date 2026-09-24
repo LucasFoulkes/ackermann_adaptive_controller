@@ -285,12 +285,15 @@ class AdaptiveCore:
         return t if t and t > 0.0 else None
 
     def capability(self):
-        """What planners may count on (0 = unknown): the worse-side minimum
-        turning radius (derated until confirmed), the creep speed capped at
-        the operating speed, and the time budget of one start."""
+        """What planners may count on (0 = unknown): the minimum turning
+        radius per travel direction and side and the worst of them, the
+        creep speed capped at the operating speed, and the time budget of
+        one start."""
         creep, launch = self.creep_speed(), self.launch_duration()
+        radii = self.turning.side_radii(self.model)
         return dict(
             min_turning_radius=self.turning.min_turning_radius(self.model),
+            **{f'min_turning_radius_{name}': r for name, r in radii.items()},
             turning_confirmed=bool(self.turning.confirmed),
             creep_speed=min(creep, self.v_op) if creep and self.v_op > 0.0 else 0.0,
             launch_time=launch + 0.5 * (self.policy.lon_delay + self.policy.tau_d) if launch else 0.0)
@@ -609,9 +612,12 @@ class AdaptiveCore:
         p = self.policy
         v_floor = max(V_EFF_FLOOR_FRAC * self.v_op, 1e-3)
         v_eff = cmd_v if abs(cmd_v) > v_floor else (sgn(v) or sgn(cmd_v) or 1.0) * max(abs(v), v_floor)
-        # No more curvature than the car has, at the speed it is about to do.
-        kappa_max = self.turning.max_curvature(self.model, v_eff)
-        kappa_des = clamp(cmd_w / v_eff, -kappa_max, kappa_max)
+        # No more curvature than the car has that way, at the speed it is
+        # about to do. Only that cell's limit: capping every turn at the
+        # worst cell would keep the other cells from ever reaching lock.
+        kappa_req = cmd_w / v_eff
+        kappa_max = self.turning.curvature_limit(self.model, self.turning.cell(kappa_req, v_eff), v_eff)
+        kappa_des = clamp(kappa_req, -kappa_max, kappa_max)
         # The trim compares today's yaw with the curvature commanded one
         # lateral dead time ago in the same cell -- the command that caused it.
         lag = self.lat_delay + p.tau_s

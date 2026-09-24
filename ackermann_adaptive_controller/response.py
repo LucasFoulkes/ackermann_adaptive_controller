@@ -72,6 +72,10 @@ class TurningLimit:
     and measures what it really gets."""
 
     KEYS = ('left', 'right', 'left_rev', 'right_rev')
+    # Planner-facing names: travel direction and the side the car turns to
+    # (curvature = yaw rate / speed > 0 is left, whichever way it travels).
+    SIDES = {'forward_left': (1.0, 1.0), 'forward_right': (1.0, -1.0),
+             'reverse_left': (-1.0, 1.0), 'reverse_right': (-1.0, -1.0)}
 
     def __init__(self, policy):
         self.p = policy
@@ -82,6 +86,10 @@ class TurningLimit:
     @staticmethod
     def key(qs, v):
         return ('left' if qs >= 0.0 else 'right') + ('_rev' if v < 0.0 else '')
+
+    def cell(self, kappa, v):
+        """The cell whose steering gives curvature of kappa's sign travelling v's way."""
+        return self.key((sgn(kappa) or 1.0) * sgn(self.prior_a0), v)
 
     def observe(self, qs, kappa, v):
         """One settled sample. Only hard steering, turning the way the servo
@@ -117,16 +125,25 @@ class TurningLimit:
         """Both forward sides measured."""
         return self.cells['left'].confirmed and self.cells['right'].confirmed
 
-    def max_curvature(self, model, v=None):
-        """The worst cell's full-lock curvature (the planner takes one radius
-        for forward and reverse arcs)."""
-        kappa = min(self.lock(model, key, v) for key in self.KEYS)
+    def curvature_limit(self, model, key, v=None):
+        """One cell's full-lock curvature, within the radius bounds."""
+        kappa = self.lock(model, key, v)
         if not finite(kappa):
             kappa = 0.0
         return clamp(kappa, 1.0 / self.p.radius_ceiling, 1.0 / self.p.radius_floor)
 
+    def max_curvature(self, model, v=None):
+        """The worst cell's full-lock curvature: what one radius for every
+        direction and side has to be."""
+        return min(self.curvature_limit(model, key, v) for key in self.KEYS)
+
     def min_turning_radius(self, model, v=None):
         return 1.0 / self.max_curvature(model, v)
+
+    def side_radii(self, model):
+        """Full-lock radius per travel direction and turning side (SIDES)."""
+        return {name: 1.0 / self.curvature_limit(model, self.cell(kappa, d))
+                for name, (d, kappa) in self.SIDES.items()}
 
     def radii(self, model):
         """Each cell's full-lock radius, and whether it was measured."""

@@ -248,7 +248,7 @@ class AckermannAdaptiveController(Node):
         cap = self.core.capability()
         last = self._capability
         if only_if_changed and last is not None and all(
-                math.isclose(cap[k], last[k], rel_tol=0.01 if k == 'min_turning_radius' else 0.0)
+                math.isclose(cap[k], last[k], rel_tol=0.01 if k.startswith('min_turning_radius') else 0.0)
                 for k in cap):
             return
         self._capability = cap

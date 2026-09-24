@@ -65,3 +65,33 @@ def test_steering_cells_must_agree_on_the_servo():
     assert sane_gain_cells([2.17, -4.55, -2.50, 4.32], 1.25)[1:3] == [1.25, 1.25]  # a tie: the prior
     assert sane_gain_cells([-1.3, -1.2, -1.0, -1.1], 1.25) == [-1.3, -1.2, -1.0, -1.1]  # inverted servo
     assert sane_gain_cells([2.4, 0.15, 2.2, 1.7], 1.25)[1] == 2.2                   # collapsed cell
+
+
+def test_cells_follow_the_turn_and_the_travel_direction():
+    t, m = limit_and_model()
+    assert (t.cell(1.0, 0.3), t.cell(-1.0, 0.3)) == ('left', 'right')
+    assert (t.cell(1.0, -0.3), t.cell(-1.0, -0.3)) == ('left_rev', 'right_rev')
+    for _ in range(LOCK_EVIDENCE):
+        t.observe(0.8, 0.8 * 2.5, 0.3)
+    assert t.side_radii(m) == pytest.approx(dict(forward_left=0.4, forward_right=0.5,
+                                                 reverse_left=0.5, reverse_right=0.5))
+    t.prior_a0 = -1.25                          # a servo wired the other way round
+    assert t.cell(1.0, 0.3) == 'right'
+
+
+def test_a_weak_side_does_not_keep_the_strong_side_from_being_measured():
+    """Every turn used to be capped at the worst cell's curvature: once the
+    weak right side was known, left turns never passed ~half steering, so
+    the left lock was never measured. The right is learned first here, as
+    on the robot (its right turns about half as tight as its left)."""
+    core, plant = AdaptiveCore(), RobotPlant()
+    plant.a0_right = 0.55 * plant.a0
+    t = settle_sense(core, plant)
+    for w in (-0.3, -0.6, -0.9):
+        _, t = drive(core, plant, lambda s, w=w: (0.3, w), 12.0, t0=t)
+    assert core.turning.cells['right'].confirmed and not core.turning.cells['left'].vals
+    for w in (0.6, 0.9):
+        _, t = drive(core, plant, lambda s, w=w: (0.3, w), 12.0, t0=t)
+    assert core.turning.cells['left'].confirmed
+    radii = core.turning.side_radii(core.model)
+    assert radii['forward_left'] < 0.7 * radii['forward_right']
