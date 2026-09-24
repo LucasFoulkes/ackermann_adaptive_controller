@@ -11,7 +11,7 @@ def test_bootstrap_uses_controller_prior_when_no_recording_exists(tmp_path):
     params={'state_file':str(tmp_path/'missing.yaml'),'prior_a0':2.,'radius_push_margin':1.2}
     limits=turning_limits(params)
     c=AdaptiveCore(Policy(prior_a0=2.,radius_push_margin=1.2))
-    assert limits['controller_radius']==pytest.approx(c.envelope.min_turning_radius(c.model))
+    assert limits['controller_radius']==pytest.approx(c.turning.min_turning_radius(c.model))
     other=turning_limits(dict(params,prior_a0=3.))
     assert other['controller_radius']!=limits['controller_radius']
 
@@ -24,7 +24,7 @@ def test_bootstrap_uses_saved_model_not_a_nav2_constant(tmp_path):
     expected=AdaptiveCore(p);assert expected.load_state(state)
     limits=turning_limits({'state_file':str(path),'validate_lat':True})  # unknown keys ignored
     assert limits['source']=='saved_controller_model'
-    assert limits['controller_radius']==pytest.approx(expected.envelope.min_turning_radius(expected.model))
+    assert limits['controller_radius']==pytest.approx(expected.turning.min_turning_radius(expected.model))
     assert limits['planner_radius']==pytest.approx(limits['controller_radius']*p.radius_push_margin)
 
 

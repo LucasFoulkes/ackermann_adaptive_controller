@@ -17,7 +17,8 @@ Only what can be observed directly is learned:
              and the breakaway wire per direction, from starts.
   steering   curvature = a0[cell]*qs + a1 + a2*qs*v^2, cell = travel dir x side,
              by RLS on settled samples, inverted through a published copy that
-             a newer fit replaces only after predicting later driving better.
+             a newer fit replaces only after predicting later driving better;
+             and the full-lock curvature per cell, from hard-steered samples.
 Control: throttle = hold(request) + PI on the speed error; from rest a start
 begins just under the breakaway and ramps until the car moves; a change of
 direction brakes to rest and pauses at neutral first.
@@ -33,7 +34,7 @@ from .math_utils import finite, clamp, sgn, sane_gain_cells, _span, _load_span
 from .motion import TwistEstimator
 from .policy import *  # noqa: F401,F403  (the constants are the policy)
 from .policy import Policy
-from .response import CurvatureEnvelope, DeadBand, Model, _Window
+from .response import DeadBand, Model, TurningLimit, _Window
 
 SENSE = 'SENSE'
 RUN = 'RUN'
@@ -167,7 +168,7 @@ class AdaptiveCore:
         self.steer_sign = None
         self._sign_sum = self._sign_abs = 0.0
         self._sign_n = 0
-        self.envelope = CurvatureEnvelope(p)
+        self.turning = TurningLimit(p)
 
         # Delivered actuator commands (stamp, steer, throttle). The node
         # records what the Pico acknowledged; without it (tests) the core
@@ -289,8 +290,8 @@ class AdaptiveCore:
         the operating speed, and the time budget of one start."""
         creep, launch = self.creep_speed(), self.launch_duration()
         return dict(
-            min_turning_radius=self.envelope.min_turning_radius(self.model),
-            turning_confirmed=bool(self.envelope.confirmed),
+            min_turning_radius=self.turning.min_turning_radius(self.model),
+            turning_confirmed=bool(self.turning.confirmed),
             creep_speed=min(creep, self.v_op) if creep and self.v_op > 0.0 else 0.0,
             launch_time=launch + 0.5 * (self.policy.lon_delay + self.policy.tau_d) if launch else 0.0)
 
@@ -318,7 +319,6 @@ class AdaptiveCore:
         steering sample may span it."""
         self._learning_after = max(self._learning_after, t + self.dt)
         self._hist.clear()
-        self.envelope.interrupt_validation()
         self._promo = {}
 
     # -- the step --------------------------------------------------------------------
@@ -413,7 +413,7 @@ class AdaptiveCore:
         seen = abs(cmd_v) if cmd_v else (abs(self._held_speed()) if passive and self.rolling else 0.0)
         if seen > 0.0 or self.rolling:
             self.v_op = max(seen, self.v_op * self.lam)
-        self.envelope.v_op = self.v_op
+        self.turning.v_op = self.v_op
         self._update_gates()
 
     def _held_speed(self):
@@ -539,7 +539,7 @@ class AdaptiveCore:
         cell = max(range(4), key=lambda i: abs(phi[i]))
         if abs(phi[cell]) >= 0.15:
             self._score_steering(cell, e_new, e_pub)
-        self.envelope.observe_validated(qs, kappa, v, self.model, (self._roll_since, self._dir_since))
+        self.turning.observe(qs, kappa, v)
         if abs(qs) >= 0.5 * READY_LAT_QS_SPAN and self.steer_sign is None:
             self._sign_sum += qs * kappa
             self._sign_abs += abs(qs * kappa)
@@ -593,7 +593,7 @@ class AdaptiveCore:
         """Lock the servo direction; cells still at the declared seed carry
         no evidence and move to the signed prior so they cannot outvote it."""
         self.steer_sign = sign
-        self.envelope.prior_a0 = self.prior_a0
+        self.turning.prior_a0 = self.prior_a0
         seed = self.policy.prior_a0
         if self.prior_a0 != seed:
             for theta in (self.lat.theta, self.lat_pub):
@@ -610,7 +610,7 @@ class AdaptiveCore:
         v_floor = max(V_EFF_FLOOR_FRAC * self.v_op, 1e-3)
         v_eff = cmd_v if abs(cmd_v) > v_floor else (sgn(v) or sgn(cmd_v) or 1.0) * max(abs(v), v_floor)
         # No more curvature than the car has, at the speed it is about to do.
-        kappa_max = self.envelope.max_curvature(self.model, v_eff, derate=False)
+        kappa_max = self.turning.max_curvature(self.model, v_eff)
         kappa_des = clamp(cmd_w / v_eff, -kappa_max, kappa_max)
         # The trim compares today's yaw with the curvature commanded one
         # lateral dead time ago in the same cell -- the command that caused it.
@@ -765,8 +765,7 @@ class AdaptiveCore:
             'spans': {'qs': [self.qs_lo, self.qs_hi]},
             'steer_sign': self.steer_sign,
             'trim': self.trim_cells(),
-            'envelope': self.envelope.state(),
-            'envelope_validation_version': 1,
+            'turning': self.turning.state(),
             'throttle': {'fwd': self.hold[1.0].state(), 'rev': self.hold[-1.0].state()},
             'deadband': self.deadband.state(),
             'lunge': list(self.lunge.vals),
@@ -777,7 +776,7 @@ class AdaptiveCore:
     def load_state(self, d):
         """Restore a saved profile (versions 1-5). Returns False, changing
         nothing, if it is not a valid profile. From versions before 5 only
-        the directly measured parts are kept (steering, envelope, breakaway,
+        the directly measured parts are kept (steering, breakaway,
         surface windows, trim): their throttle model was a different kind of
         thing, and the hold curves learn from the first steady driving."""
         if not isinstance(d, dict) or d.get('version') not in (1, 2, 3, 4, 5):
@@ -795,15 +794,15 @@ class AdaptiveCore:
         spans = d.get('spans') or {}
         if not isinstance(spans, dict):
             return False
-        envelope, deadband = CurvatureEnvelope(p), DeadBand()
+        turning, deadband = TurningLimit(p), DeadBand()
         qs = (None, None)
         if d['version'] >= 2:
-            if not envelope.load(d.get('envelope')):
+            if d['version'] < 5 and not isinstance(d.get('envelope'), dict):
                 return False
             if 'deadband' in d and not deadband.load(d['deadband']):
                 return False
-            if d.get('envelope_validation_version') != 1:
-                envelope = CurvatureEnvelope(p)   # unvalidated legacy evidence
+            if d['version'] >= 5 and not turning.load(d.get('turning')):
+                return False                  # (older 'envelope' windows were ratios: not carried)
             qs = _load_span(spans.get('qs'))
         else:
             n_lat = 0
@@ -815,10 +814,10 @@ class AdaptiveCore:
                 return False
 
         # Valid: commit.
-        self.envelope, self.deadband, self.hold = envelope, deadband, hold
+        self.turning, self.deadband, self.hold = turning, deadband, hold
         v_op = d.get('v_op')
         self.v_op = float(v_op) if finite(v_op) and v_op > 0.0 else 0.0
-        self.envelope.v_op = self.v_op
+        self.turning.v_op = self.v_op
         self._update_gates()
         sign = d.get('steer_sign')
         if sign in (1, -1):
@@ -828,8 +827,8 @@ class AdaptiveCore:
         lat = list(sane_gain_cells(lat[:4], self.prior_a0)) + lat[4:]
         if not self._steering_valid(lat):
             lat, n_lat = [self.prior_a0] * 4 + [0.0, 0.0], 0
-            self.envelope = CurvatureEnvelope(p)
-            self.envelope.v_op, self.envelope.prior_a0 = self.v_op, self.prior_a0
+            self.turning = TurningLimit(p)
+            self.turning.v_op, self.turning.prior_a0 = self.v_op, self.prior_a0
         self.lat.seed(lat, n_lat, P0)
         self.lat_pub, self.lat_pub_n = list(lat), n_lat
         self.qs_lo, self.qs_hi = qs

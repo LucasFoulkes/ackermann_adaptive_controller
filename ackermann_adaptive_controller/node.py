@@ -327,11 +327,11 @@ class AckermannAdaptiveController(Node):
             self.get_logger().warn(f'ignoring unreadable state file: {exc}')
             return False
         if self.core.load_state(data):
-            r = self.core.envelope.min_turning_radius(self.core.model)
+            r = self.core.turning.min_turning_radius(self.core.model)
             self.get_logger().info(
                 f'restored model from {self.state_file} '
                 f'(turning radius {r:.3f} m, '
-                f'envelope {"confirmed" if self.core.envelope.confirmed else "unconfirmed"})')
+                f'full lock {"measured" if self.core.turning.confirmed else "from the steering model"})')
             return True
         self.get_logger().warn(
             f'state file {self.state_file} failed validation; ignoring')
@@ -400,8 +400,9 @@ class AckermannAdaptiveController(Node):
             'hold_rev': curve(-1.0),
             'overspeed_trips': str(c.n_overspeed),
             'steering_ready': str(c.ready_lat),
-            'min_turning_radius': f'{c.envelope.min_turning_radius(m):.3f}',
-            'envelope': 'confirmed' if c.envelope.confirmed else 'derated model',
+            'min_turning_radius': f'{c.turning.min_turning_radius(m):.3f}',
+            'lock_radii': ' '.join(f"{k}={r:.2f}{'' if seen else '(model)'}"
+                                   for k, (r, seen) in c.turning.radii(m).items()),
             'breakaway': (f"fwd={c.deadband.raw(1.0) or 0.0:.3f} "
                           f"rev={c.deadband.raw(-1.0) or 0.0:.3f}"),
             'surface': (f"creep={'%.3f' % creep if creep else '-'} "

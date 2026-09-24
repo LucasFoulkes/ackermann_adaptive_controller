@@ -22,9 +22,9 @@ def turning_limits(parameters):
                 source = 'saved_controller_model'
         except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError):
             pass
-    radius = core.envelope.min_turning_radius(core.model)
+    radius = core.turning.min_turning_radius(core.model)
     planner = radius * policy.radius_push_margin
     if not all(math.isfinite(v) and v > 0 for v in (radius, planner)):
         raise ValueError('Controller cannot provide finite positive turning limits')
     return dict(controller_radius=radius, planner_radius=planner, source=source,
-                envelope_confirmed=core.envelope.confirmed)
+                turning_confirmed=core.turning.confirmed)

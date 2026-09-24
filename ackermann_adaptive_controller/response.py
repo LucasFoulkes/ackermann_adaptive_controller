@@ -1,16 +1,16 @@
-"""Learned response snapshot, turning envelope and throttle dead band."""
+"""Learned response snapshot, full-lock turning limits and throttle dead band."""
 import statistics
 from collections import deque
 from dataclasses import dataclass
 
 from .math_utils import finite, clamp, sgn, sane_gain_cells
-from .policy import (DEADBAND_EVIDENCE, DEADBAND_MAX, DEADBAND_TRUST, ENV_DERATE,
-                     ENV_EVIDENCE, ENV_QS_THRESHOLD, SPAN_FLOOR)
+from .policy import (DEADBAND_EVIDENCE, DEADBAND_MAX, DEADBAND_TRUST, LOCK_EVIDENCE,
+                     LOCK_QS, SPAN_FLOOR)
 
 
 @dataclass
 class Model:
-    """What has been learned, for control, envelope, logging."""
+    """What has been learned about steering, for control, turning limits, logging."""
 
     a0l: float = 0.0        # steering gain, forward, left  (qs > 0)
     a0r: float = 0.0        # steering gain, forward, right (qs < 0)
@@ -58,133 +58,93 @@ class _Window:
         return False
 
 
-class CurvatureEnvelope:
-    """How tightly the vehicle really turns at full lock.
+class TurningLimit:
+    """How tightly the car turns at full lock, measured per cell (travel
+    direction x steering side): Ackermann geometry says the lock radius is
+    the same both ways, but linkages are rarely symmetric and slip differs.
 
-    Learned per travel direction and steering side as the ratio of achieved
-    to model-predicted curvature near lock (a ratio, so it is speed-correct
-    through the model's understeer term). Evidence must come from three
-    separate settled turns that agree with the published model within 25%
-    and with each other within 0.15; one long turn, wrong-sign or much
-    weaker turns never shrink the envelope (sustained ratios near 0.10
-    once grew the planner radius from 0.69 m to 5.9 m). Until confirmed, the
-    model's extrapolation is derated: a larger, conservative radius.
-    """
+    Each settled sample steered hard (|steering| >= LOCK_QS) gives the lock
+    curvature |curvature| / |steering| (near lock the geometry is close to
+    linear); a cell's limit is the median of its recent samples, so one slip
+    cannot move it. A cell not yet driven hard uses the steering model's own
+    full-lock prediction, undiminished: the planner then asks for turns the
+    model believes in, and a car that cannot make them saturates its steering
+    and measures what it really gets."""
 
     KEYS = ('left', 'right', 'left_rev', 'right_rev')
 
     def __init__(self, policy):
         self.p = policy
-        for key in self.KEYS:
-            setattr(self, key, _Window(ENV_EVIDENCE))
-        self.v_op = 0.0                  # speed the radius is quoted at
+        self.cells = {key: _Window(LOCK_EVIDENCE) for key in self.KEYS}
+        self.v_op = 0.0                  # speed the model's prediction is taken at
         self.prior_a0 = policy.prior_a0  # signed once the servo sign is known
-        self.interrupt_validation()
 
     @staticmethod
-    def predict(model, qs, v):
-        return qs * (model.a0_cell(qs, v) + model.a2 * v * v) + model.a1
+    def key(qs, v):
+        return ('left' if qs >= 0.0 else 'right') + ('_rev' if v < 0.0 else '')
 
-    def interrupt_validation(self):
-        """Forget uncommitted turns; accepted limits stay."""
-        self._validation_model = None
-        self._turn_token = None
-        self._turn_rows = []
-        self._turn_done = False
-        self._turns = {key: deque(maxlen=3) for key in self.KEYS}
-
-    def observe_validated(self, qs, kappa, v, model, maneuver):
-        """One accepted near-lock sample of the settled maneuver ``maneuver``."""
-        if not finite(qs, kappa, v) or abs(qs) < ENV_QS_THRESHOLD:
+    def observe(self, qs, kappa, v):
+        """One settled sample. Only hard steering, turning the way the servo
+        turns, counts -- and not a steering that barely turns the car: that
+        is a dead servo or linkage (the same threshold the controller uses),
+        not how tightly this car turns."""
+        if not finite(qs, kappa, v) or abs(qs) < LOCK_QS or not v:
             return False
-        signature = (model.a0l, model.a0r, model.a0l_rev, model.a0r_rev, model.a1, model.a2)
-        if signature != self._validation_model:
-            self.interrupt_validation()
-            self._validation_model = signature
-        key = ('left' if qs >= 0 else 'right') + ('_rev' if v < 0 else '')
-        token = (maneuver, key)
-        if token != self._turn_token:
-            self._turn_token, self._turn_rows, self._turn_done = token, [], False
-        predicted = self.predict(model, qs, v)
-        if not finite(predicted) or abs(predicted) < 1e-3:
+        if kappa * qs * sgn(self.prior_a0) <= 0.0 or abs(kappa) / abs(qs) < self.p.den_min:
             return False
-        ratio = kappa / predicted
-        if not finite(ratio) or not 0.75 <= ratio <= 1.25:
-            # Disagreement belongs to steering-model learning, not here.
-            self._turn_rows = []
-            self._turns[key].clear()
-            self._turn_done = True
-            return False
-        if self._turn_done:
-            return False
-        self._turn_rows.append(ratio)
-        if len(self._turn_rows) < ENV_EVIDENCE:
-            return False
-        self._turn_done = True
-        turns = self._turns[key]
-        turns.append(tuple(self._turn_rows))
-        means = [sum(rows) / len(rows) for rows in turns]
-        if len(turns) < 3 or max(means) - min(means) > 0.15:
-            return False
-        window = getattr(self, key)
-        window.vals.clear()
-        window.vals.extend([r for rows in turns for r in rows][-window.vals.maxlen:])
+        self.cells[self.key(qs, v)].add(abs(kappa) / abs(qs))
         return True
+
+    def model_lock(self, model, key, v):
+        """The steering model's curvature at full lock in this cell."""
+        a0c = sane_gain_cells((model.a0l, model.a0r, model.a0l_rev, model.a0r_rev),
+                              self.prior_a0)[self.KEYS.index(key)]
+        eff = a0c + model.a2 * v * v
+        floor = SPAN_FLOOR * abs(a0c)
+        span = eff if abs(eff) >= floor and eff * a0c > 0.0 else sgn(a0c) * floor
+        side = 1.0 if key.startswith('left') else -1.0
+        return abs(model.a1 + side * span)
+
+    def lock(self, model, key, v=None):
+        """Full-lock curvature of one cell: measured, else the model's."""
+        w = self.cells[key]
+        if w.confirmed:
+            return w.value
+        return self.model_lock(model, key, self.v_op if v is None else v)
 
     @property
     def confirmed(self):
-        return self.left.confirmed and self.right.confirmed
+        """Both forward sides measured."""
+        return self.cells['left'].confirmed and self.cells['right'].confirmed
 
-    def fidelity(self):
-        """Worst-direction achieved/predicted ratio at full lock, or None."""
-        if not self.confirmed:
-            return None
-        return min([self.left.value, self.right.value]
-                   + [w.value for w in (self.left_rev, self.right_rev) if w.confirmed])
-
-    def max_curvature(self, model, v=None, derate=True):
-        """Curvature reachable at full lock in the WORST of the four cells
-        (Smac plans forward and reverse arcs with one radius), at speed v
-        (default: the operating speed). ``derate=False`` is for the
-        controller's own clamp: derated, it would keep the steering below
-        the evidence threshold and the envelope could never confirm."""
-        v = self.v_op if v is None else v
-        cells = sane_gain_cells((model.a0l, model.a0r, model.a0l_rev, model.a0r_rev),
-                                self.prior_a0)
-        vv = model.a2 * v * v
-
-        def span(a0c):
-            eff = a0c + vv
-            floor = SPAN_FLOOR * abs(a0c)
-            return eff if abs(eff) >= floor and eff * a0c > 0.0 else sgn(a0c) * floor
-
-        kappa = min(abs(model.a1 + span(cells[0])), abs(model.a1 - span(cells[1])),
-                    abs(model.a1 + span(cells[2])), abs(model.a1 - span(cells[3])))
+    def max_curvature(self, model, v=None):
+        """The worst cell's full-lock curvature (the planner takes one radius
+        for forward and reverse arcs)."""
+        kappa = min(self.lock(model, key, v) for key in self.KEYS)
         if not finite(kappa):
             kappa = 0.0
-        ratio = self.fidelity()
-        if ratio is None:
-            kappa *= ENV_DERATE if derate else 1.0
-        else:
-            kappa *= min(ratio, 1.0)   # evidence only ever shrinks the model
         return clamp(kappa, 1.0 / self.p.radius_ceiling, 1.0 / self.p.radius_floor)
 
     def min_turning_radius(self, model, v=None):
         return 1.0 / self.max_curvature(model, v)
 
+    def radii(self, model):
+        """Each cell's full-lock radius, and whether it was measured."""
+        return {key: (1.0 / max(self.lock(model, key), 1e-6), self.cells[key].confirmed)
+                for key in self.KEYS}
+
     def state(self):
-        return {key: list(getattr(self, key).vals) for key in self.KEYS}
+        return {key: list(self.cells[key].vals) for key in self.KEYS}
 
     def load(self, d):
         if not isinstance(d, dict):
             return False
-        # Legacy files have no reverse windows; never invent them.
-        vals = {key: d.get(key, [] if key.endswith('_rev') else None) for key in self.KEYS}
-        if not all(isinstance(v, list) and all(finite(x) and x >= 0.0 for x in v)
+        vals = {key: d.get(key, []) for key in self.KEYS}
+        if not all(isinstance(v, list) and all(finite(x) and x > 0.0 for x in v)
                    for v in vals.values()):
             return False
         for key in self.KEYS:
-            getattr(self, key).load(vals[key], -1.0, float('inf'))
+            self.cells[key].load(vals[key], 0.0, float('inf'))
         return True
 
 

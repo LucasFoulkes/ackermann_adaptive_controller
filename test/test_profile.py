@@ -25,7 +25,7 @@ def trained():
 
 
 def test_the_robots_version_4_profile_keeps_what_was_measured():
-    """Steering, envelope, breakaway, surface windows and trim carry over;
+    """Steering, breakaway, surface windows and trim carry over;
     the old throttle model was another kind of thing, so both hold curves
     start from their own breakaway priors."""
     d = robot_profile()
@@ -36,18 +36,19 @@ def test_the_robots_version_4_profile_keeps_what_was_measured():
     assert core.deadband.raw(1.0) == pytest.approx(0.407, abs=1e-3)
     assert core.creep_speed() and core.launch_duration()
     assert core.trim_cells()['fwd_right'] == pytest.approx(-0.1188, abs=1e-3)
-    assert not core.envelope.confirmed
+    assert not core.turning.confirmed      # old envelope windows were ratios: not carried
     assert core.hold[1.0].count == 0 and core.hold[-1.0].count == 0
     for d_ in (1.0, -1.0):
         assert 0.05 < core.hold_wire(d_, core.v_op) < core.breakaway(d_)
 
 
-def test_navigation_starts_from_the_same_radius_as_before_the_rewrite():
+def test_navigation_starts_from_the_models_full_lock_radius():
     limits = turning_limits({'state_file': str(ROBOT), 'launch_effort_limit': 0.85,
                              'radius_push_margin': 1.2})
     assert limits['source'] == 'saved_controller_model'
-    assert limits['controller_radius'] == pytest.approx(1.0785320952, rel=1e-6)
-    assert limits['planner_radius'] == pytest.approx(1.2942385143, rel=1e-6)
+    # the model's full-lock prediction, no longer derated: 1/1.545 at v_op
+    assert limits['controller_radius'] == pytest.approx(0.6471192, rel=1e-5)
+    assert limits['planner_radius'] == pytest.approx(0.6471192 * 1.2, rel=1e-5)
 
 
 def test_a_saved_profile_round_trips():
@@ -76,6 +77,7 @@ def damaged_v5(**throttle):
     lambda: None, lambda: {}, lambda: {**robot_profile(), 'version': 9},
     lambda: {**robot_profile(), 'lateral': [1.0, float('nan'), 1.0, 1.0, 0.0, 0.0]},
     lambda: {**robot_profile(), 'envelope': 'x'},
+    lambda: {**trained().state(), 'turning': {'left': [-1.0]}},
     lambda: {**robot_profile(), 'deadband': {'fwd': [2.0]}},
     lambda: {**robot_profile(), 'n_lat': 'many'},
     lambda: damaged_v5(fwd={'theta': [0.2, float('nan'), 2.0], 'count': 3}),
@@ -90,15 +92,14 @@ def test_a_corrupt_profile_is_refused_and_changes_nothing(damage):
     assert fresh.state() == before
 
 
-def test_older_layouts_load_and_unvalidated_evidence_is_dropped():
+def test_older_layouts_load_and_their_ratio_windows_are_dropped():
     v1 = {'version': 1, 'lateral': [1.4, 0.02, -0.2], 'longitudinal': [2.2, 0.0, -0.3]}
     core = AdaptiveCore()
     assert core.load_state(v1)
     assert core.lat_pub == [1.4] * 4 + [0.02, -0.2] and core.lat_pub_n == 0
     legacy = robot_profile()
-    legacy.pop('envelope_validation_version')
     legacy['envelope'] = {k: [0.1] * 36 for k in ('left', 'right', 'left_rev', 'right_rev')}
-    assert core.load_state(legacy) and not core.envelope.confirmed
+    assert core.load_state(legacy) and not core.turning.confirmed
 
 
 def test_a_dead_steering_model_is_never_saved():

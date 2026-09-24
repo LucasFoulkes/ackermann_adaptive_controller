@@ -140,9 +140,9 @@ class SurfaceCapability(_ParameterPusher):
 
 class TurningCapability(_ParameterPusher):
     """Push the learned minimum turning radius: the follower gets the physical
-    radius, the planner that radius times radius_push_margin. Until turns
-    confirm the envelope this is the model's derated radius (larger, so
-    conservative); Nav2's YAML carries no fixed radius of its own."""
+    radius, the planner that radius times radius_push_margin. A cell not yet driven at lock uses
+    the steering model's full-lock prediction; Nav2's YAML carries no fixed
+    radius of its own."""
 
     def __init__(self, node, parameters, make_client=AsyncParameterClient):
         super().__init__(node, make_client)
