@@ -59,6 +59,48 @@ class _Window:
         return False
 
 
+class MedianBelief:
+    """A measured quantity: the median of its samples, settled (belief.py)
+    once confirmed and agreeing. A settled one only checks new samples; a
+    run of disagreeing ones restarts it from what they measured."""
+
+    def __init__(self, evidence, span=3):
+        self.window = _Window(evidence, span)
+        self.belief = Belief()
+        self._checked = deque(maxlen=max(evidence * span, 30))
+
+    @property
+    def confirmed(self):
+        return self.window.confirmed
+
+    @property
+    def value(self):
+        return self.window.value
+
+    def observe(self, x):
+        """One sample. Returns 'settled', 'reopened' or None."""
+        z = self._z(x)
+        if self.belief.settled:
+            self._checked.append(x)        # the current run of surprises
+            event = self.belief.observe(z)
+            if event == 'reopened':        # restart from what those samples measured
+                self.window.vals = deque(self._checked, maxlen=self.window.vals.maxlen)
+            if event == 'reopened' or self.belief.cusum == 0.0:
+                self._checked.clear()
+            return event
+        self.window.add(x)
+        return self.belief.observe(z, self.window.confirmed)
+
+    def _z(self, x):
+        """How far a sample is from the median, in robust spreads."""
+        vals = self.window.vals
+        if not vals:
+            return 0.0
+        m = self.window.value
+        mad = statistics.median(abs(v - m) for v in vals)
+        return (x - m) / max(1.4826 * mad, 0.05 * abs(m), 1e-9)
+
+
 class TurningLimit:
     """How tightly the car turns at full lock, measured per cell (travel
     direction x steering side): Ackermann geometry says the lock radius is
@@ -82,9 +124,9 @@ class TurningLimit:
 
     def __init__(self, policy):
         self.p = policy
-        self.cells = {key: _Window(LOCK_EVIDENCE) for key in self.KEYS}
-        self.beliefs = {key: Belief() for key in self.KEYS}
-        self._checked = {key: deque(maxlen=3 * LOCK_EVIDENCE) for key in self.KEYS}
+        self._cells = {key: MedianBelief(LOCK_EVIDENCE) for key in self.KEYS}
+        self.cells = {key: m.window for key, m in self._cells.items()}
+        self.beliefs = {key: m.belief for key, m in self._cells.items()}
         self.v_op = 0.0                  # speed the model's prediction is taken at
         self.prior_a0 = policy.prior_a0  # signed once the servo sign is known
 
@@ -106,28 +148,7 @@ class TurningLimit:
             return None
         if kappa * qs * sgn(self.prior_a0) <= 0.0 or abs(kappa) / abs(qs) < self.p.den_min:
             return None
-        key, x = self.key(qs, v), abs(kappa) / abs(qs)
-        window, belief = self.cells[key], self.beliefs[key]
-        z = self._z(window, x)
-        if belief.settled:
-            self._checked[key].append(x)   # the current run of surprises
-            event = belief.observe(z)
-            if event == 'reopened':        # restart from what those turns measured
-                window.vals = deque(self._checked[key], maxlen=window.vals.maxlen)
-            if event == 'reopened' or belief.cusum == 0.0:
-                self._checked[key].clear()
-            return event
-        window.add(x)
-        return belief.observe(z, window.confirmed)
-
-    @staticmethod
-    def _z(window, x):
-        """How far a sample is from the cell's median, in robust spreads."""
-        if not window.vals:
-            return 0.0
-        m = window.value
-        mad = statistics.median(abs(v - m) for v in window.vals)
-        return (x - m) / max(1.4826 * mad, 0.05 * m)
+        return self._cells[self.key(qs, v)].observe(abs(kappa) / abs(qs))
 
     def model_lock(self, model, key, v):
         """The steering model's curvature at full lock in this cell."""

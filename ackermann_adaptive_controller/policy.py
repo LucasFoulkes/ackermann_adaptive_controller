@@ -94,6 +94,9 @@ ACCEL_EVAL_EVERY = 20
 ACCEL_MIN_WINDOWS = 60   # before b is used...
 ACCEL_MIN_R2 = 0.3       # ...the windows must be explained this well...
 ACCEL_MAX_REL_SE = 0.1   # ...and b known to this fraction
+STOP_EVIDENCE = 5        # stops per kind and direction before their deceleration is known
+STOP_FROM = 0.15         # m/s: a cut below this is too slow to time
+STOP_MAX_TIME = 2.0      # s: a longer "stop" was not one (pushed, a hill)
 ODOM_LATENCY0 = 0.09     # s, odometry age (capture to control) before one is measured
 SIMC_TC = 1.5            # speed loop closed-loop time constant, in loop dead times (SIMC:
                          # 1 is tight, larger is gentler); with b the loop gains follow from it
@@ -126,8 +129,9 @@ ROLL_OVER_BREAKAWAY = 0.7  # prior: rolling needs this fraction of the (derated)
 # -- throttle: starts, reversals, safety -----------------------------------------
 LAUNCH_RAMP = 0.15       # wire per second while still not moving
 LAUNCH_CAP = 0.6         # start ceiling unless launch_effort_limit is set
-NEUTRAL_DWELL = 0.4      # s at zero before a new direction (ESCs arm reverse from neutral)
-BRAKE_GAIN = 0.5         # wire per m/s while braking to a reversal
+NEUTRAL_DWELL = 0.4      # s at zero before a new direction (ESCs arm reverse from neutral);
+                         # when coasting to rest the wire is at zero from the cut, so it counts from there
+BRAKE_GAIN = 0.5         # wire per m/s while braking to a reversal (when coasting is not quicker: Stopping)
 BRAKE_MAX = 0.3
 IV_MAX = 0.3             # speed-loop integral authority (wire)
 STALL_CMD_FRAC = 0.15    # |cmd| above this x v_op means "motion wanted"

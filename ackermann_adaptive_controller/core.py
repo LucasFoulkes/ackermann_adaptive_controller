@@ -30,7 +30,7 @@ from collections import deque
 from dataclasses import dataclass
 
 from .belief import Belief
-from .dynamics import DELAYS, SteeringDelay, ThrottleResponse
+from .dynamics import DELAYS, SteeringDelay, Stopping, ThrottleResponse
 from .identification import RLS
 from .math_utils import finite, clamp, sgn, sane_gain_cells, _span, _load_span
 from .motion import TwistEstimator
@@ -41,7 +41,7 @@ from .response import DeadBand, Model, TurningLimit, _Window
 SENSE = 'SENSE'
 RUN = 'RUN'
 STATE_VERSION = 5
-MODES = ('stop', 'start', 'drive', 'brake', 'neutral', 'steer_wait')
+MODES = ('stop', 'start', 'drive', 'brake', 'neutral', 'steer_wait', 'coast')
 
 
 @dataclass
@@ -226,6 +226,8 @@ class AdaptiveCore:
         self._acc_ticks = deque()                # (t, v, climb, direction, wire each candidate lag ago)
         self._acc_last = None
         self.odom_latency = ODOM_LATENCY0
+        self.stopping = Stopping()
+        self._release = None                     # (t, speed, kind, direction) since the wire was cut
         self.qs_lo = self.qs_hi = None
         self._promo = {}
         self.steer_sign = None
@@ -450,6 +452,7 @@ class AdaptiveCore:
                 c = self._us_cand[i]
                 self._us_cand[i] = u[0] if c is None else c + self.alpha * (u[0] - c)
         self._throttle_window(t, v, back)
+        self._track_stop(t, back[DELAYS.index(self.throttle.lag)])
         if self._us_cand[DELAYS.index(self.lat_delay)] is not None:
             self._us_f = self._us_cand[DELAYS.index(self.lat_delay)]
             self._usf_hist.append((t, self._us_f))
@@ -601,6 +604,37 @@ class AdaptiveCore:
             self.events.append((f"hold curve ({'forward' if d > 0 else 'reverse'})",
                                 f'stopped {STALL_SURPRISES} times under its own hold wire; learning again '
                                 f'from {w0:.3f} + {w1:.3f}|v|'))
+
+    def _track_stop(self, t, u):
+        """From the wire being cut (coast) or turned against the motion
+        (brake) at speed, to the speed reaching zero: that stop's mean
+        deceleration, for Stopping."""
+        d = self._roll_dir
+        if self.rolling:
+            push = d * u[1] if u is not None and d else None
+            if push is None or push > MIN_PUSH:
+                self._release = None                  # driving (or unknown)
+                return
+            kind = 'brake' if push < -MIN_PUSH else 'coast'
+            # A brake decides the stop from where it starts; a brake that ends
+            # at neutral (a reversal's pause) before the car is at rest is
+            # still a braked stop.
+            if self._release is None or (kind == 'brake' and self._release[2] == 'coast'):
+                if abs(self.v_fast) >= STOP_FROM:
+                    self._release = (t, abs(self.v_fast), kind, d)
+            return
+        if self._release is not None:
+            t0, v0, kind, d = self._release
+            stopped = self._still_since if self._still_since is not None else t
+            self._release = None
+            if 0.05 < stopped - t0 < STOP_MAX_TIME and abs(self.grade) < SLOPE_SKIP:
+                event = self.stopping.observe(kind, d, v0 / (stopped - t0))
+                if event:
+                    value = self.stopping.m[(kind, d)].value
+                    self.events.append((f"{'coasting' if kind == 'coast' else 'braking'} "
+                                        f"({'forward' if d > 0 else 'reverse'})",
+                                        {'settled': f'settled: {value:.2f} m/s^2 to rest',
+                                         'reopened': 'stops kept disagreeing; measuring it again'}[event]))
 
     def _throttle_window(self, t, v, back):
         """Every ACCEL_STRIDE while rolling one way with the wire (at every
@@ -885,10 +919,15 @@ class AdaptiveCore:
         # is a tick of launch ramp past the breakaway.
         moving = sgn(self.v) if abs(self.v) > self.still else 0.0
         if moving and moving != want:
-            # Wrong way: brake to rest, then pause at neutral.
-            self.mode, self.iv, self._start_since = 'brake', 0.0, None
-            self._neutral_until = self.now + NEUTRAL_DWELL
-            return self.prev_us, -moving * min(BRAKE_MAX, BRAKE_GAIN * abs(v))
+            # Wrong way: to rest, then the pause at neutral. Coast when that
+            # gets the car going the other way sooner (learned, Stopping): the
+            # ESC then sits at neutral from the cut and the pause runs while it
+            # coasts; after a brake the pause starts at rest.
+            brake = not self.stopping.coast_is_quicker(moving, abs(v))
+            if brake or self.mode != 'coast':
+                self._neutral_until = self.now + NEUTRAL_DWELL
+            self.mode, self.iv, self._start_since = ('brake' if brake else 'coast'), 0.0, None
+            return self.prev_us, (-moving * min(BRAKE_MAX, BRAKE_GAIN * abs(v)) if brake else 0.0)
         if self.now < self._neutral_until:
             self.mode, self.iv = 'neutral', 0.0
             return us, 0.0
@@ -998,6 +1037,7 @@ class AdaptiveCore:
             'n_lat': int(self.lat_pub_n),
             'lat_delay': self.lat_delay,
             'response': self.throttle.state(),
+            'stopping': self.stopping.state(),
             'odom_latency': self.odom_latency,
             'spans': {'qs': [self.qs_lo, self.qs_hi]},
             'steer_sign': self.steer_sign,
@@ -1075,6 +1115,7 @@ class AdaptiveCore:
             self.steer_delay = SteeringDelay(float(d['lat_delay']))
             self.lat_delay = self.steer_delay.delay
         self.throttle.load(d.get('response'))
+        self.stopping.load(d.get('stopping'))
         if finite(d.get('odom_latency')) and 0.0 <= d['odom_latency'] < 1.0:
             self.odom_latency = float(d['odom_latency'])
         for key, win, bound in (('lunge', self.lunge, 5.0), ('launch_time', self.launch_time, 60.0)):

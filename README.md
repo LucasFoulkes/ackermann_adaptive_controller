@@ -116,6 +116,13 @@ what was settled.
   settled like the rest (a run of misses restarts its record). A new
   steering delay re-opens the steering fit (its samples were aligned to the
   old one).
+- Stopping (`dynamics.py`), per direction: the deceleration from the wire
+  being cut (coasting) or turned against the motion (braking) to rest,
+  the median of recent stops, settled like the rest. A reversal coasts when
+  that gets the car moving the other way sooner -- the ESC sits at neutral
+  while it coasts, so the neutral pause runs meanwhile; after braking it only
+  starts at rest -- and brakes otherwise (downhill, slippery). It brakes
+  until both are known.
 - Speed loop gains: from b and the loop's dead time (throttle lag, measured
   odometry age, the feedback filter), SIMC for an integrating plant with a
   closed-loop time `SIMC_TC` dead times; the policy's `kp_v`/`ki_v` until b
@@ -127,8 +134,9 @@ fixed (profile or parameters).
 
 ## Safety behaviour
 
-Direction changes brake to rest, then hold neutral for `NEUTRAL_DWELL` before
-the new leg. From rest the throttle waits until the steering has turned.
+Direction changes come to rest (coasting or braking, whichever gets the car
+going the other way sooner), with the wire at neutral for `NEUTRAL_DWELL`
+before the new leg. From rest the throttle waits until the steering has turned.
 "Stalled" (motion wanted, none for `STALL_TIME`) is reported. An odometry gap
 stops output. Measured speed over `OVERSPEED_RATIO` x the request +
 `OVERSPEED_MARGIN_FRAC` x `v_op` in the requested direction takes propulsion

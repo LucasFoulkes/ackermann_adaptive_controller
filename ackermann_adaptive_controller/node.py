@@ -405,6 +405,10 @@ class AckermannAdaptiveController(Node):
                                     if c.throttle.b[d] else f'{name} unknown'
                                     for name, d in (('fwd', 1.0), ('rev', -1.0)))
                          + ' ; speed loop kp %.3f ki %.3f' % c.speed_gains(1.0)),
+            'stopping': ' '.join(
+                f"{kind} {name} {v:.2f}" if (v := c.stopping.decel(kind, d)) else f'{kind} {name} -'
+                for kind in ('coast', 'brake') for name, d in (('fwd', 1.0), ('rev', -1.0)))
+                + f" m/s^2; reversals {'coast' if c.stopping.coast_is_quicker(1.0, c.v_op or 0.3) else 'brake'}",
             'hold_fwd': curve(1.0),
             'hold_rev': curve(-1.0),
             'overspeed_trips': str(c.n_overspeed),

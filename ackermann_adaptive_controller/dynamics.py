@@ -12,7 +12,7 @@ from collections import deque
 
 from .belief import Belief
 from .math_utils import finite, sgn
-from .policy import (ACCEL_EVAL_EVERY, ACCEL_MAX_REL_SE, ACCEL_MIN_R2, ACCEL_MIN_WINDOWS,
+from .policy import (NEUTRAL_DWELL, STOP_EVIDENCE, ACCEL_EVAL_EVERY, ACCEL_MAX_REL_SE, ACCEL_MIN_R2, ACCEL_MIN_WINDOWS,
                      ACCEL_RECORD, DELAY_CLEARLY, DELAY_EVAL_EVERY, DELAY_MIN_SAMPLES, DELAY_RECORD)
 
 DELAYS = tuple(round(0.05 * i, 2) for i in range(17))      # candidate delays, 0 to 0.8 s
@@ -217,4 +217,54 @@ class ThrottleResponse:
                 self._model[direction] = tuple(float(x) for x in model)
                 if isinstance(beliefs, dict):
                     self.beliefs[direction].load(beliefs.get(name))   # settled stays settled
+        return True
+
+
+class Stopping:
+    """How the car comes to rest, per travel direction: the deceleration
+    after the wire is cut (coasting) and after it is turned against the
+    motion (braking), each the median of recent stops, settled like the
+    rest. For a reversal what counts is when the car can move the other way:
+    braking stops it sooner but the neutral pause only starts at rest;
+    coasting sits at neutral all along. Until both are known it brakes."""
+
+    KINDS = ('coast', 'brake')
+
+    def __init__(self):
+        from .response import MedianBelief
+        self.m = {(k, d): MedianBelief(STOP_EVIDENCE) for k in self.KINDS for d in (1.0, -1.0)}
+
+    def observe(self, kind, direction, decel):
+        """One stop: its mean deceleration (m/s^2). Returns 'settled',
+        'reopened' or None."""
+        if kind not in self.KINDS or direction not in (1.0, -1.0) or not finite(decel) or not 0.05 < decel < 20.0:
+            return None
+        return self.m[(kind, direction)].observe(decel)
+
+    def decel(self, kind, direction):
+        m = self.m[(kind, direction)]
+        return m.value if m.confirmed else None
+
+    def coast_is_quicker(self, direction, speed):
+        """Coasting to rest gets the car moving the other way sooner than
+        braking and then pausing at neutral."""
+        coast, brake = self.decel('coast', direction), self.decel('brake', direction)
+        if coast is None or brake is None or not speed > 0.0:
+            return False
+        return max(speed / coast, NEUTRAL_DWELL) < speed / brake + NEUTRAL_DWELL
+
+    NAMES = {('coast', 1.0): 'coast_fwd', ('coast', -1.0): 'coast_rev',
+             ('brake', 1.0): 'brake_fwd', ('brake', -1.0): 'brake_rev'}
+
+    def state(self):
+        return {name: {'vals': list(self.m[key].window.vals), 'belief': self.m[key].belief.state_dict()}
+                for key, name in self.NAMES.items()}
+
+    def load(self, d):
+        if not isinstance(d, dict):
+            return False
+        for key, name in self.NAMES.items():
+            entry = d.get(name)
+            if isinstance(entry, dict) and self.m[key].window.load(entry.get('vals'), 0.0, 20.0):
+                self.m[key].belief.load(entry.get('belief'))
         return True
