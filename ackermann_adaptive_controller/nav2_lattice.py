@@ -11,6 +11,10 @@ The planner reverses by driving the forward primitives of the opposite
 heading backwards, so an arc that curves left in the direction of travel is,
 in reverse, steered right: travel_radii() maps the four measured cells
 (travel direction x steering side) onto the file's two sides.
+
+The four cells also go into the file (lattice_metadata.steering_radii): the
+workspace's nav2_smac_planner fork uses them for its Reeds-Shepp goal
+approach and its smoother's end curves, which otherwise take one radius.
 """
 import json
 import math
@@ -85,12 +89,18 @@ def _poses(start, end, point, radius, straight_first, straight, arc, resolution)
     return out
 
 
-def generate(left_radius, right_radius, resolution):
-    """The lattice as Nav2 reads it: per heading a straight move and one arc
+CELLS_ORDER = ('forward_left', 'forward_right', 'reverse_left', 'reverse_right')
+
+
+def generate(steering, resolution):
+    """The lattice as Nav2 reads it, for a car with these full-lock radii
+    (``steering``: CELLS_ORDER -> m): per heading a straight move and one arc
     each way to the neighbouring heading, each the shortest that ends on a
-    cell with at least that side's radius."""
-    if not (left_radius > 0.0 and right_radius > 0.0 and resolution > 0.0):
-        raise ValueError('radii and resolution must be positive')
+    cell with at least that travel side's radius."""
+    if set(steering) != set(CELLS_ORDER) or not all(r > 0.0 for r in steering.values()) \
+            or not resolution > 0.0:
+        raise ValueError('four positive radii and a positive resolution are needed')
+    left_radius, right_radius = travel_radii(**steering)
     reach = math.ceil(3.0 * max(left_radius, right_radius) / resolution)
     straight_min = min(left_radius, right_radius) * SMALLEST_TURN
     primitives = []
@@ -132,23 +142,25 @@ def generate(left_radius, right_radius, resolution):
             # heuristic: the wider side, which both sides can drive.
             turning_radius=max(left_radius, right_radius),
             left_turning_radius=left_radius, right_turning_radius=right_radius,
+            steering_radii={cell: steering[cell] for cell in CELLS_ORDER},
             grid_resolution=resolution, stopping_threshold=5,
             num_of_headings=len(HEADINGS), heading_angles=HEADINGS,
             number_of_trajectories=len(primitives)),
         primitives=primitives)
 
 
-def write(left_radius, right_radius, resolution, directory):
+def write(steering, resolution, directory):
     """Generate and write the lattice atomically; return its path. The name
     carries the radii, so a new file is a new parameter value (Nav2 reloads
     lattice_filepath when it changes). Older files beyond the last few are
     removed."""
     directory = Path(directory).expanduser()
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f'lattice_L{left_radius:.3f}_R{right_radius:.3f}_{resolution:.3f}.json'
+    radii = '_'.join(f'{steering[cell]:.3f}' for cell in CELLS_ORDER)
+    path = directory / f'lattice_{radii}_{resolution:.3f}.json'
     if not path.exists():
         tmp = path.with_suffix('.tmp')
-        tmp.write_text(json.dumps(generate(left_radius, right_radius, resolution)))
+        tmp.write_text(json.dumps(generate(steering, resolution)))
         os.replace(tmp, path)
     os.utime(path)
     old = sorted(directory.glob('lattice_*.json'), key=lambda f: f.stat().st_mtime)[:-5]

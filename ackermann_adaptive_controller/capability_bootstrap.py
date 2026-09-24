@@ -4,7 +4,6 @@ from pathlib import Path
 import math
 import yaml
 from .core import AdaptiveCore
-from .nav2_lattice import travel_radii
 from .policy import Policy
 
 
@@ -25,9 +24,8 @@ def turning_limits(parameters):
             pass
     radius = core.turning.min_turning_radius(core.model)
     sides = core.turning.side_radii(core.model)
-    planner = [r * policy.radius_push_margin for r in travel_radii(
-        sides['forward_left'], sides['forward_right'], sides['reverse_left'], sides['reverse_right'])]
-    if not all(math.isfinite(v) and v > 0 for v in (radius, *sides.values(), *planner)):
+    planner = {side: r * policy.radius_push_margin for side, r in sides.items()}
+    if not all(math.isfinite(v) and v > 0 for v in (radius, *sides.values(), *planner.values())):
         raise ValueError('Controller cannot provide finite positive turning limits')
-    return dict(controller_radius=radius, controller_radii=sides, planner_radii=tuple(planner),
+    return dict(controller_radius=radius, controller_radii=sides, planner_radii=planner,
                 source=source, turning_confirmed=core.turning.confirmed)

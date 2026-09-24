@@ -153,11 +153,10 @@ class TurningCapability(_ParameterPusher):
 
     The follower gets each side's physical full-lock radius
     (<controller_radius_param>_<side>). The planner gets a State Lattice
-    whose left and right arcs use the travel-frame radii (nav2_lattice.
-    travel_radii) times radius_push_margin: a new file next to the one it
-    was launched with, at that file's resolution, set as its lattice
-    parameter. Each side changes Nav2 only when it moves by the change
-    thresholds. A side not yet driven at lock is the steering model's
+    for the four radii times radius_push_margin (nav2_lattice): a new file
+    next to the one it was launched with, at that file's resolution, set as
+    its lattice parameter. Each side changes Nav2 only when it moves by the
+    change thresholds. A side not yet driven at lock is the steering model's
     prediction."""
 
     SIDES = ('forward_left', 'forward_right', 'reverse_left', 'reverse_right')
@@ -174,7 +173,7 @@ class TurningCapability(_ParameterPusher):
         self.absolute = float(parameters['radius_abs_change'])
         self.margin = float(parameters['radius_push_margin'])
         self.filtered = {}
-        self.lattice = None        # (left, right, path) of the planner's lattice
+        self.lattice = None        # (side -> radius, path) of the planner's lattice
         self.lattice_home = None   # (directory, resolution) of the launch's lattice
         if not 0 < self.alpha <= 1 or min(self.relative, self.absolute) < 0 or not self.margin > 0:
             raise ValueError('invalid turning capability filter/change/margin parameters')
@@ -201,12 +200,11 @@ class TurningCapability(_ParameterPusher):
         if self.lattice_home is None:
             self._read(self.planner, self._launched_with)
             return
-        left, right = (self.margin * r for r in nav2_lattice.travel_radii(
-            *(self.filtered[side] for side in self.SIDES)))
-        if self.lattice is None or self._moved(left, self.lattice[0]) or self._moved(right, self.lattice[1]):
-            path = nav2_lattice.write(left, right, self.lattice_home[1], self.lattice_home[0])
-            self.lattice = (left, right, path)
-        path = self.lattice[2]
+        want = {side: self.margin * self.filtered[side] for side in self.SIDES}
+        if self.lattice is None or any(self._moved(want[s], self.lattice[0][s]) for s in self.SIDES):
+            path = nav2_lattice.write(want, self.lattice_home[1], self.lattice_home[0])
+            self.lattice = (want, path)
+        path = self.lattice[1]
         self._push(self.planner, path, lambda prev: prev != path)
 
     def _launched_with(self, path):
@@ -217,7 +215,8 @@ class TurningCapability(_ParameterPusher):
         with open(path) as fh:
             meta = json.load(fh)['lattice_metadata']
         self.lattice_home = (os.path.dirname(path), float(meta['grid_resolution']))
-        if 'left_turning_radius' in meta and 'right_turning_radius' in meta:
-            self.lattice = (float(meta['left_turning_radius']), float(meta['right_turning_radius']), path)
+        radii = meta.get('steering_radii')
+        if isinstance(radii, dict) and set(radii) == set(self.SIDES):
+            self.lattice = ({side: float(radii[side]) for side in self.SIDES}, path)
             self.confirmed[self.planner] = path
             self.confirmed_at[self.planner] = time.monotonic()
