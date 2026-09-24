@@ -29,6 +29,7 @@ import statistics
 from collections import deque
 from dataclasses import dataclass
 
+from .belief import Belief
 from .identification import RLS
 from .math_utils import finite, clamp, sgn, sane_gain_cells, _span, _load_span
 from .motion import TwistEstimator
@@ -60,14 +61,28 @@ class HoldCurve:
 
     Until the first window the curve is the direction's own prior (w0 a
     fraction of its measured breakaway); the first window starts the fit
-    from there. A window far off an
-    established fit is not the car (a push, a snag) and is skipped."""
+    from there. While learning, a window far off an established fit is not
+    the car (a push, a snag) and is skipped. Once it predicts the hold wire
+    at the operating speed to HOLD_CONFIDENT and its windows agree, it
+    settles (belief.py): frozen, every window only checks it, and a run of
+    misses re-opens it from where it is."""
 
     def __init__(self):
         self.fit = RLS([0.0, 0.0, 0.0], 1.0, P_MAX,
                        bounds=[(0.0, 1.0), (0.0, None), (0.0, None)])
-        self.fit.P = [[HOLD_P0[i] if i == j else 0.0 for j in range(3)] for i in range(3)]
+        self._open()
         self.resid_var = HOLD_RESID_SD ** 2
+        self.belief = Belief()
+        self.stalls = 0              # stops under this curve's wire since it last held
+
+    def _open(self):
+        self.fit.P = [[HOLD_P0[i] if i == j else 0.0 for j in range(3)] for i in range(3)]
+
+    def confident(self, speed):
+        """Its hold wire at this speed is known to HOLD_CONFIDENT."""
+        phi = (1.0, abs(speed), 0.0)
+        var = sum(phi[i] * self.fit.P[i][j] * phi[j] for i in range(3) for j in range(3))
+        return self.count >= HOLD_SETTLE_MIN and math.sqrt(max(var, 0.0) * self.resid_var) <= HOLD_CONFIDENT
 
     @property
     def count(self):
@@ -85,24 +100,52 @@ class HoldCurve:
         w0, w1, kg = self.params(w0_prior)
         return clamp(w0 + w1 * abs(speed) + kg * climb, -1.0, 1.0)
 
-    def observe(self, speed, climb, wire, w0_prior, lam):
-        """One steady window. Returns True if it was learned."""
+    def observe(self, speed, climb, wire, w0_prior, v_op):
+        """One steady window. Returns (learned, belief event or None)."""
         if not finite(speed, climb, wire):
-            return False
+            return False, None
         if not self.count:
             self.fit.theta = self.prior(w0_prior)
         phi = [1.0, abs(speed), climb]
         r = wire - self.fit.predict(phi)
-        if self.count >= HOLD_GATE_AFTER and abs(r) > HOLD_OUTLIER_SIGMA * math.sqrt(self.resid_var):
-            return False
-        if not self.fit.update(phi, wire, lam):
-            return False
+        z = r / math.sqrt(self.resid_var)
+        event = None
+        if self.belief.settled:
+            event = self.belief.observe(z)
+            if event != 'reopened':
+                return False, None
+            self._open()                      # learn again from here
+        elif self.count >= HOLD_GATE_AFTER and abs(z) > HOLD_OUTLIER_SIGMA:
+            return False, None
+        if not self.fit.update(phi, wire, 1.0):
+            return False, event
+        self.stalls = 0
         self.resid_var = max(0.9 * self.resid_var + 0.1 * r * r, 0.01 ** 2)
+        if event is None:
+            event = self.belief.observe(z, self.confident(v_op))
+        return True, event
+
+    def stalled(self, breakaway):
+        """The car came to rest under at least this curve's own hold wire
+        while motion was wanted. STALL_SURPRISES of them (no steady window
+        between) mean the ground changed too much for any steady window to
+        form: learn again, from at least what the latest starts say rolling
+        needs. Returns True when it re-opened."""
+        self.stalls += 1
+        if self.stalls < STALL_SURPRISES:
+            return False
+        self.stalls = 0
+        if breakaway:
+            self.fit.theta[0] = clamp(max(self.fit.theta[0], ROLL_OVER_BREAKAWAY * breakaway), 0.0, 1.0)
+        if self.belief.settled:
+            self.belief.reopen()
+        self._open()
         return True
 
     def state(self):
         return {'theta': list(self.fit.theta), 'count': int(self.count),
-                'resid_sd': math.sqrt(self.resid_var)}
+                'resid_sd': math.sqrt(self.resid_var), 'P': [list(row) for row in self.fit.P],
+                'belief': self.belief.state_dict()}
 
     def load(self, d):
         """Restore a saved curve with an open covariance. False if malformed."""
@@ -117,6 +160,11 @@ class HoldCurve:
         sd = d.get('resid_sd')
         if finite(sd) and sd > 0.0:
             self.resid_var = sd * sd
+        P = d.get('P')
+        if (isinstance(P, list) and len(P) == 3 and all(isinstance(r, list) and len(r) == 3 for r in P)
+                and all(finite(*r) for r in P) and all(P[i][i] > 0.0 for i in range(3))):
+            self.fit.P = [[float(x) for x in r] for r in P]   # its confidence, not re-opened
+        self.belief.load(d.get('belief'))
         return True
 
 
@@ -162,6 +210,7 @@ class AdaptiveCore:
                        bounds=[None] * 5 + [(None, 0.0)], absorber=(0, 1, 2, 3))
         self.lat_pub = list(self.lat.theta)      # what control inverts
         self.lat_pub_n = 0
+        self.events = []                         # (what, what happened), for the node's log
         self.lat_delay = p.lat_delay
         self.qs_lo = self.qs_hi = None
         self._promo = {}
@@ -178,6 +227,7 @@ class AdaptiveCore:
         self._wire_sign, self._wire_on_since = 0.0, None
         self.qs = 0.0                             # modelled servo state
         self._us_f = None                         # delayed steering, filtered like psidot
+        self._usf_hist = deque()                  # (t, _us_f) over the last settling time
         self._learning_after = float('-inf')
 
         # Motion latch.
@@ -368,6 +418,9 @@ class AdaptiveCore:
         u = self.command_at(t - self.lat_delay)
         if u is not None:
             self._us_f = u[0] if self._us_f is None else self._us_f + self.alpha * (u[0] - self._us_f)
+            self._usf_hist.append((t, self._us_f))
+            while self._usf_hist and self._usf_hist[0][0] < t - self.policy.tau_s - 2.0 * SENSOR_TAU:
+                self._usf_hist.popleft()
         self._update_scale(cmd_v, passive)
         learning = self._learn_throttle()
         learning = self._learn_steering_sample(v) or learning
@@ -450,6 +503,7 @@ class AdaptiveCore:
             self._still_since = t if self._still_since is None else self._still_since
             if t - self._still_since > 0.3:
                 self.rolling = False
+                self._check_stall(cmd_v)
         else:
             self._still_since = None
         d = sgn(self.v_fast)
@@ -482,6 +536,27 @@ class AdaptiveCore:
             slow = self._wire_on_since is not None and t - self._wire_on_since > DEADBAND_SLOW_START
             (self.deadband.observe if slow else self.deadband.observe_upper)(d, flat)
 
+    def _check_stall(self, cmd_v):
+        """The car just came to rest. If motion that way was still wanted and
+        the wire (as it acted) pushed at least the hold curve's own wire for
+        the request all along, the curve is too low for this ground."""
+        d = self._roll_dir
+        if not d or abs(cmd_v) <= self.stall_cmd_min or sgn(cmd_v) != d or self.now < self._learning_after:
+            return
+        p = self.policy
+        lag = p.lon_delay + p.tau_d
+        stamps = [h[0] for h in self._hist if h[0] >= self.now - STALL_LOOKBACK]
+        wires = [self.command_at(s - lag) for s in stamps]
+        need = self.hold_wire(d, min(abs(cmd_v), self.v_op or abs(cmd_v)), self.climb(d))
+        if len(wires) < 3 or any(u is None or u[1] * d < need for u in wires):
+            return
+        curve = self.hold[d]
+        if curve.stalled(self.breakaway(d)):
+            w0, w1, _ = curve.params(0.0)
+            self.events.append((f"hold curve ({'forward' if d > 0 else 'reverse'})",
+                                f'stopped {STALL_SURPRISES} times under its own hold wire; learning again '
+                                f'from {w0:.3f} + {w1:.3f}|v|'))
+
     # -- learning ------------------------------------------------------------------------
 
     def _learn_throttle(self):
@@ -511,8 +586,15 @@ class AdaptiveCore:
             return False                      # coasting, braking, cut, or pushed by hand
         push = d * sum(u[1] for u in wires) / len(wires)
         climb = sum(-d * h[2] for h in window) / len(window)
-        lam = math.exp(math.log(0.5) * HOLD_STRIDE / T_FORGET)
-        if not self.hold[d].observe(mean_v, climb, push, self.w0_prior(d), lam):
+        curve = self.hold[d]
+        learned, event = curve.observe(mean_v, climb, push, self.w0_prior(d), self.v_op)
+        if event:
+            w0, w1, kg = curve.params(0.0)
+            self.events.append((f"hold curve ({'forward' if d > 0 else 'reverse'})", {
+                'settled': f'settled: {w0:.3f} + {w1:.3f}|v| + {kg:.2f} climb ({curve.count} windows)',
+                'reopened': f'kept missing (last {curve.belief.last_z:+.1f} sigma); learning again from '
+                            f'{w0:.3f} + {w1:.3f}|v|'}[event]))
+        if not learned:
             return False
         self._steady_at[d] = self.now
         return True
@@ -526,34 +608,46 @@ class AdaptiveCore:
                 or self._us_f is None or abs(v) <= self.gate_s or abs(self.psidot) >= 4.0
                 or (self.v_op > 0.0 and abs(v) > LEARN_OVERSPEED_RATIO * self.v_op)):
             return False
+        recent = [u for _, u in self._usf_hist]
+        steady = len(recent) >= 3 and max(recent) - min(recent) <= STEER_STEADY
         held = self._held_speed()
         v_k = held if abs(held) > self.gate_s and sgn(held) == sgn(v) else v
-        return self._learn_steering(self._us_f, self.psidot / v_k, v, v_k)
+        return self._learn_steering(self._us_f, self.psidot / v_k, v, v_k, steady)
 
-    def _learn_steering(self, qs, kappa, v, v_k):
+    def _learn_steering(self, qs, kappa, v, v_k, steady=True):
+        """One steering sample. It teaches the training fit (the published
+        model changes only when that clearly predicts better: _score_steering);
+        a steady one also measures full lock. And the servo sign."""
         qsp, qsn = max(qs, 0.0), min(qs, 0.0)
         cells = [qsp, qsn, 0.0, 0.0] if v >= 0.0 else [0.0, 0.0, qsp, qsn]
         phi = cells + [1.0, qs * v_k * v_k]
         e_new = (kappa - self.lat.predict(phi)) ** 2      # a-priori: honest
         e_pub = (kappa - sum(a * b for a, b in zip(self.lat_pub, phi))) ** 2
-        if not self.lat.update(phi, kappa, self.lam):
-            return False
-        self.qs_lo, self.qs_hi = _span(self.qs_lo, self.qs_hi, self.qs)
-        cell = max(range(4), key=lambda i: abs(phi[i]))
-        if abs(phi[cell]) >= 0.15:
-            self._score_steering(cell, e_new, e_pub)
-        self.turning.observe(qs, kappa, v)
+        event = self.turning.observe(qs, kappa, v) if steady else None
+        if event:
+            key = self.turning.key(qs, v)
+            self.events.append((f'full lock ({key})', {
+                'settled': f'settled: radius {1.0 / self.turning.cells[key].value:.2f} m',
+                'reopened': 'hard turns kept disagreeing; measuring it again'}[event]))
         if abs(qs) >= 0.5 * READY_LAT_QS_SPAN and self.steer_sign is None:
             self._sign_sum += qs * kappa
             self._sign_abs += abs(qs * kappa)
             self._sign_n += 1
             if self._sign_n >= SIGN_EVIDENCE and abs(self._sign_sum) >= SIGN_AGREEMENT * self._sign_abs:
                 self._establish_sign(sgn(self._sign_sum))
+        if not self.lat.update(phi, kappa, self.lam):
+            return False
+        self.qs_lo, self.qs_hi = _span(self.qs_lo, self.qs_hi, self.qs)
+        cell = max(range(4), key=lambda i: abs(phi[i]))
+        if abs(phi[cell]) >= 0.15:
+            self._score_steering(cell, e_new, e_pub)
         return True
 
     def _score_steering(self, cell, e_new, e_pub):
         """Publish the training fit only once it predicts later driving
-        better than the published one in every cell it would change."""
+        better than the published one in every cell it would change, and
+        changes one by PROMOTE_MEANINGFUL: a model that makes sense stays
+        put until the car stops matching it."""
         n, sn, sp = self._promo.get(cell, (0, 0.0, 0.0))
         self._promo[cell] = (n + 1, sn + e_new, sp + e_pub)
         total = sum(r[0] for r in self._promo.values())
@@ -564,17 +658,23 @@ class AdaptiveCore:
             self._promo = {}
             return
         tested = {c for c, r in self._promo.items() if r[0] >= PROMOTE_CELL_SAMPLES}
-        affected = set()
+        affected, change = set(), 0.0
         for c in range(4):
             side = 1.0 if c % 2 == 0 else -1.0
             for speed in (0.0, self.v_op):
                 old = side * (self.lat_pub[c] + self.lat_pub[5] * speed ** 2) + self.lat_pub[4]
                 new = side * (theta[c] + theta[5] * speed ** 2) + theta[4]
+                change = max(change, abs(new - old) / max(abs(old), 0.1))
                 if abs(new - old) > 0.15 * max(abs(old), 0.1):
                     affected.add(c)
-        if tested and affected <= tested:
+        if change < PROMOTE_MEANINGFUL:
+            self._promo = {}
+        elif tested and affected <= tested:
             if all(self._promo[c][1] < 0.8 * self._promo[c][2] for c in tested):
                 self.lat_pub, self.lat_pub_n = list(theta), self.lat.count
+                gains = ' '.join(f'{g:.2f}' for g in theta[:4])
+                self.events.append(('steering model', f'replaced: it predicted the car {change:.0%} '
+                                                      f'off; gains now {gains}, trim {theta[4]:+.3f}'))
             self._promo = {}
         elif total >= PROMOTE_GIVE_UP:
             self._promo = {}
@@ -838,6 +938,7 @@ class AdaptiveCore:
             self.turning.v_op, self.turning.prior_a0 = self.v_op, self.prior_a0
         self.lat.seed(lat, n_lat, P0)
         self.lat_pub, self.lat_pub_n = list(lat), n_lat
+
         self.qs_lo, self.qs_hi = qs
         if finite(d.get('lat_delay')) and 0.0 < d['lat_delay'] <= 2.5:
             self.lat_delay = float(d['lat_delay'])

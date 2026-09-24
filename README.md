@@ -62,14 +62,26 @@ controller's launch steering wait).
 
 ## What it learns
 
+Everything learned follows one rule, the way a driver learns a car: learn
+until the estimate is confident and its predictions hold up, then leave it
+alone and only check it; learn again when it keeps being wrong -- a run of
+misses, not one odd observation (`belief.py`: a CUSUM of squared normalized
+errors, `SURPRISE_*`). Each change is logged by the node ("hold curve
+(forward): settled ...", "... kept missing; learning again ...") and the
+state is on `/diagnostics` and in the profile, so a restart does not reopen
+what was settled.
+
 - Steering: curvature = a0[cell] * steer + a1 + a2 * steer * v^2, one gain per
   travel direction x steering side, by RLS on the steering command one
   `lat_delay` ago. Control inverts a *published* copy that the training fit
   replaces only after predicting later driving better in every cell it would
-  change. The servo's sign is established from the first 20 hard-steering
+  change, and changing some cell's curvature by `PROMOTE_MEANINGFUL`: the
+  training fit keeps learning in the background, the model in use stays put. The servo's sign is established from the first 20 hard-steering
   samples. A per-cell curvature trim absorbs what the model misses.
-- Full lock, per cell: each settled sample steered past `LOCK_QS` measures
-  |curvature| / |steer|; a cell's limit is the median of its recent samples.
+- Full lock, per cell: each sample steered past `LOCK_QS` with the steering
+  held still (`STEER_STEADY`) measures |curvature| / |steer|; a cell's limit
+  is the median of its samples. A confirmed cell settles; a run of hard turns
+  that disagree restarts it from what they measured.
   A cell not yet driven hard uses the model's full-lock prediction,
   undiminished. Each turn is held to its own cell's limit, so every cell gets
   driven to lock and measured; a cell the model over-promises saturates the
@@ -80,6 +92,12 @@ controller's launch steering wait).
   moves throughout, shifted by the actuator lag): an energy balance, with no
   acceleration differenced and no delay to identify. Priors come from that
   direction's own breakaway. A PI loop (`kp_v`, `ki_v`) corrects around it.
+  A curve settles once it knows the hold wire at `v_op` to `HOLD_CONFIDENT`
+  (its confidence is saved); settled windows only check it. Stopping
+  `STALL_SURPRISES` times under its own hold wire while motion is wanted
+  also re-opens it (new ground: no steady window can form). Known limit: how
+  far to raise it then is not known until the acceleration per wire is
+  learned; the car creeps meanwhile (`test_new_ground_is_relearned`, xfail).
 - Starts: the median wire that broke the car free from rest, per direction
   (the last few starts follow the current surface). A start begins at
   `DEADBAND_TRUST` of it and ramps until the car moves. The lunge after

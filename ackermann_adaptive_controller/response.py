@@ -3,6 +3,7 @@ import statistics
 from collections import deque
 from dataclasses import dataclass
 
+from .belief import Belief
 from .math_utils import finite, clamp, sgn, sane_gain_cells
 from .policy import (DEADBAND_EVIDENCE, DEADBAND_MAX, DEADBAND_TRUST, LOCK_EVIDENCE,
                      LOCK_QS, SPAN_FLOOR)
@@ -69,7 +70,9 @@ class TurningLimit:
     cannot move it. A cell not yet driven hard uses the steering model's own
     full-lock prediction, undiminished: the planner then asks for turns the
     model believes in, and a car that cannot make them saturates its steering
-    and measures what it really gets."""
+    and measures what it really gets. A confirmed cell whose samples agree
+    settles (belief.py): later hard turns only check it, and a run of
+    disagreeing ones restarts the cell from what those turns measured."""
 
     KEYS = ('left', 'right', 'left_rev', 'right_rev')
     # Planner-facing names: travel direction and the side the car turns to
@@ -80,6 +83,8 @@ class TurningLimit:
     def __init__(self, policy):
         self.p = policy
         self.cells = {key: _Window(LOCK_EVIDENCE) for key in self.KEYS}
+        self.beliefs = {key: Belief() for key in self.KEYS}
+        self._checked = {key: deque(maxlen=3 * LOCK_EVIDENCE) for key in self.KEYS}
         self.v_op = 0.0                  # speed the model's prediction is taken at
         self.prior_a0 = policy.prior_a0  # signed once the servo sign is known
 
@@ -95,13 +100,34 @@ class TurningLimit:
         """One settled sample. Only hard steering, turning the way the servo
         turns, counts -- and not a steering that barely turns the car: that
         is a dead servo or linkage (the same threshold the controller uses),
-        not how tightly this car turns."""
+        not how tightly this car turns. Returns the cell's belief change
+        ('settled', 'reopened') or None."""
         if not finite(qs, kappa, v) or abs(qs) < LOCK_QS or not v:
-            return False
+            return None
         if kappa * qs * sgn(self.prior_a0) <= 0.0 or abs(kappa) / abs(qs) < self.p.den_min:
-            return False
-        self.cells[self.key(qs, v)].add(abs(kappa) / abs(qs))
-        return True
+            return None
+        key, x = self.key(qs, v), abs(kappa) / abs(qs)
+        window, belief = self.cells[key], self.beliefs[key]
+        z = self._z(window, x)
+        if belief.settled:
+            self._checked[key].append(x)   # the current run of surprises
+            event = belief.observe(z)
+            if event == 'reopened':        # restart from what those turns measured
+                window.vals = deque(self._checked[key], maxlen=window.vals.maxlen)
+            if event == 'reopened' or belief.cusum == 0.0:
+                self._checked[key].clear()
+            return event
+        window.add(x)
+        return belief.observe(z, window.confirmed)
+
+    @staticmethod
+    def _z(window, x):
+        """How far a sample is from the cell's median, in robust spreads."""
+        if not window.vals:
+            return 0.0
+        m = window.value
+        mad = statistics.median(abs(v - m) for v in window.vals)
+        return (x - m) / max(1.4826 * mad, 0.05 * m)
 
     def model_lock(self, model, key, v):
         """The steering model's curvature at full lock in this cell."""
@@ -151,7 +177,9 @@ class TurningLimit:
                 for key in self.KEYS}
 
     def state(self):
-        return {key: list(self.cells[key].vals) for key in self.KEYS}
+        d = {key: list(self.cells[key].vals) for key in self.KEYS}
+        d['beliefs'] = {key: self.beliefs[key].state_dict() for key in self.KEYS}
+        return d
 
     def load(self, d):
         if not isinstance(d, dict):
@@ -162,6 +190,10 @@ class TurningLimit:
             return False
         for key in self.KEYS:
             self.cells[key].load(vals[key], 0.0, float('inf'))
+        beliefs = d.get('beliefs')
+        for key in self.KEYS:
+            if isinstance(beliefs, dict):
+                self.beliefs[key].load(beliefs.get(key))
         return True
 
 

@@ -212,6 +212,9 @@ class AckermannAdaptiveController(Node):
             v_meas=v_meas, psidot_meas=psidot_meas, passive=not self.active,
             z=pose.position.z, fwd=forward_axis(q.x, q.y, q.z, q.w))
         self.out_steer, self.out_drive = out.steer, out.drive
+        for what, happened in self.core.events:      # what learning settled or re-opened
+            self.get_logger().info(f'{what}: {happened}')
+        self.core.events.clear()
         self._publish_debug(t, cmd_v, cmd_w, out)
         self.publish_capability(only_if_changed=True)
         fault = self.core.steering_fault
@@ -387,7 +390,7 @@ class AckermannAdaptiveController(Node):
         def curve(d):
             w0, w1, kg = c.hold[d].params(c.w0_prior(d))
             return (f'{w0:.3f}+{w1:.3f}|v|+{kg:.2f}climb n={c.hold[d].count} '
-                    f'@v_op={c.hold_wire(d, c.v_op):.3f}')
+                    f'@v_op={c.hold_wire(d, c.v_op):.3f} {c.hold[d].belief.describe()}')
         pairs = {
             'active': str(self.active),
             'phase': c.phase,
@@ -402,6 +405,7 @@ class AckermannAdaptiveController(Node):
             'steering_ready': str(c.ready_lat),
             'min_turning_radius': f'{c.turning.min_turning_radius(m):.3f}',
             'lock_radii': ' '.join(f"{k}={r:.2f}{'' if seen else '(model)'}"
+                                   f"{'(settled)' if c.turning.beliefs[k].settled else ''}"
                                    for k, (r, seen) in c.turning.radii(m).items()),
             'breakaway': (f"fwd={c.deadband.raw(1.0) or 0.0:.3f} "
                           f"rev={c.deadband.raw(-1.0) or 0.0:.3f}"),

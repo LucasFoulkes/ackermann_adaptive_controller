@@ -63,7 +63,18 @@ GATE_FLOOR_FRAC = 0.35   # motion gate: 10 sigma of rest noise, clamped into the
 GATE_CAP_FRAC = 0.45
 SLOPE_SKIP = 0.035       # sin(grade) over which starts are not surface evidence
 MAX_GRADE = 0.42         # sin(25 deg): a steeper "grade" is a sensor fault
-T_FORGET = 170.0         # s, forgetting half-life while driving
+T_FORGET = 170.0         # s, v_op's forgetting half-life while driving
+
+# -- learning: learn, settle, learn again on surprise (belief.py) ----------------
+# A settled estimate is frozen; each observation checks it. Normal noise keeps
+# z^2 near 1: the surprise sum grows by z^2 - SURPRISE_K and only a run of
+# misses reaches SURPRISE_H ("this is weird"): about 3 clipped 4-sigma misses,
+# or 15 at 2 sigma. One odd observation adds at most SURPRISE_CLIP^2 - K.
+SURPRISE_K = 2.0
+SURPRISE_H = 40.0
+SURPRISE_CLIP = 4.0
+SETTLE_RECENT = 20       # observations checked before settling...
+SETTLE_MEAN_Z2 = 2.0     # ...whose squared errors average under this
 
 # -- throttle: the hold curve ---------------------------------------------------
 # |wire| that holds a speed, per travel direction: w0 + w1*|v| + kg*climb.
@@ -83,6 +94,11 @@ HOLD_P0 = (56.0, 25.0, 5625.0)    # prior variances / residual variance: w0 loos
 HOLD_RESID_SD = 0.03     # wire, initial residual scale
 HOLD_OUTLIER_SIGMA = 4.0  # windows this far off the fit are not the car
 HOLD_GATE_AFTER = 10     # windows before the outlier gate applies
+HOLD_SETTLE_MIN = 20     # windows before a hold curve can settle...
+HOLD_CONFIDENT = 0.01    # ...and its hold wire at v_op known this well (wire)
+STALL_SURPRISES = 3      # stops under a curve's own hold wire, motion wanted, before it learns
+                         # again: the ground changed so much no steady window can form
+STALL_LOOKBACK = 1.0     # s of wire before a stop that must have pushed at least the curve
 ROLL_OVER_BREAKAWAY = 0.7  # prior: rolling needs this fraction of the (derated) breakaway
 
 # -- throttle: starts, reversals, safety -----------------------------------------
@@ -110,6 +126,13 @@ SIGN_AGREEMENT = 0.5     # net agreement required (3:1)
 PROMOTE_SAMPLES = 24     # later samples a steering candidate is scored on
 PROMOTE_CELL_SAMPLES = 8
 PROMOTE_GIVE_UP = 120
+PROMOTE_MEANINGFUL = 0.10    # a better candidate replaces the published steering model only if some
+                             # cell's curvature changes this much: settled until something is off
+STEER_STEADY = 0.10          # a steering sample measures full lock only once the (delayed) command
+                             # held this still for a servo plus filter settling time: a transition
+                             # misses the steady-state curvature for seconds. The steering model
+                             # still learns from every sample (steady ones alone are the extremes of
+                             # a turn and bias the gains low).
 KW_DELAY_PRODUCT = 0.19  # curvature-trim integral gain * lateral dead time
 V_EFF_FLOOR_FRAC = 0.35  # yaw-rate -> curvature conversion speed floor, x v_op
 IW_MAX_FRAC = 0.10       # curvature trim authority, x prior full-lock curvature
