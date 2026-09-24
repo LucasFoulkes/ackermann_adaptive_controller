@@ -18,12 +18,7 @@ class Model:
     a0r_rev: float = 0.0    # steering gain, reverse, right
     a1: float = 0.0         # curvature at zero steering (trim)
     a2: float = 0.0         # understeer: gain change per (m/s)^2
-    b0: float = 0.0         # acceleration per unit throttle
-    b1: float = 0.0         # constant acceleration bias
-    b2: float = 0.0         # drag, per v|v|
-    b3: float = 0.0         # Coulomb friction, per sgn(v)
     n_lat: int = 0
-    n_lon: int = 0
 
     @property
     def a0(self):

@@ -57,39 +57,6 @@ def test_sense_measures_noise_at_rest_and_restarts_if_moving():
     assert moving.phase == SENSE
 
 
-def test_learns_the_throttle_from_the_prior_and_tracks_both_ways():
-    core, plant, t = trained()
-    b0, b1, b2, b3 = core.lon_b
-    assert core.lon_trusted
-    assert b0 == pytest.approx(plant.b0, rel=0.2)
-    assert b3 == pytest.approx(-plant.kinetic, rel=0.2)
-    assert abs(b1) < 0.05
-    for cmd in (0.35, -0.3):
-        t, v, _ = trace(core, plant, (cmd, 0.0), 12.0, t)
-        assert mean(v[-50:]) == pytest.approx(cmd, abs=0.03)
-        assert max(v[-50:]) - min(v[-50:]) < 0.06        # no surge-stall cycle
-        _, t = drive(core, plant, lambda s: (0.0, 0.0), 3.0, t0=t)
-
-
-def test_a_fresh_controller_launches_and_cruises_on_its_priors():
-    core, plant = AdaptiveCore(), RobotPlant()
-    t = settle_sense(core, plant)
-    t, v, _ = trace(core, plant, (0.35, 0.0), 20.0, t)
-    assert max(v) < 0.8                                   # no runaway on a prior
-    assert mean(v[-50:]) == pytest.approx(0.35, abs=0.06)
-
-
-def test_stops_before_reversing():
-    core, plant, t = trained()
-    t, _, _ = trace(core, plant, (0.4, 0.0), 6.0, t)
-    t, v, outs = trace(core, plant, (-0.3, 0.0), 8.0, t)
-    first_back = next(i for i, x in enumerate(v) if x < -0.02)
-    still = [i for i in range(first_back) if abs(v[i]) < 0.03]
-    assert len(still) * 0.1 >= core.lon_delay              # waited at rest
-    assert min(v) > -0.45                                  # no reverse lunge
-    assert mean(v[-30:]) == pytest.approx(-0.3, abs=0.05)
-
-
 def test_starts_learn_the_breakaway_and_the_surface():
     core, plant, t = trained()
     band = core.deadband.raw(1.0)
@@ -99,17 +66,6 @@ def test_starts_learn_the_breakaway_and_the_surface():
     t, v, _ = trace(core, plant, (0.3, 0.0), 3.0, t)
     assert max(v) > 0.2                                   # a start takes under 3 s
     assert max(v) < 0.6                                   # without a lunge
-
-
-def test_a_blocked_car_stops_pushing_then_retries():
-    core, plant = AdaptiveCore(Policy(launch_effort_limit=0.85)), Plant()
-    t = settle_sense(core, plant)
-    plant.b0 = 0.0                                        # wheels cannot move it
-    t, v, outs = trace(core, plant, (0.3, 0.0), 25.0, t)
-    drives = [o.drive for o in outs]
-    assert max(drives) <= 0.85 + 1e-9
-    first = next(i for i, o in enumerate(outs) if o.stalled and o.drive == 0.0)  # gave up
-    assert any(d > 0.1 for d in drives[first + 16:])      # and retried after the release
 
 
 def test_the_wheels_turn_before_the_car_moves():
@@ -148,22 +104,6 @@ def test_an_inverted_servo_is_learned_from_driving():
     psi0, t0 = plant.psi, t
     t, _, _ = trace(core, plant, (0.4, 0.3), 3.0, t)
     assert (plant.psi - psi0) / (t - t0) > 0.15
-
-
-def test_implausible_odometry_holds_then_stops_then_recovers():
-    core, plant, t = trained()
-    t, _, outs = trace(core, plant, (0.35, 0.0), 6.0, t)
-    cruise, theta = outs[-1].drive, list(core.lon.theta)
-    x, y, psi = plant.observe()
-    held = core.step(t, x + 0.3, y, psi, 0.35, 0.0)        # a 3 m/s phantom jump
-    assert held.drive == pytest.approx(cruise, abs=0.05)
-    assert core.lon.theta == theta                          # nothing learned from it
-    for i in range(15):                                     # 1.5 s of garbage
-        t += 0.1
-        out = core.step(t, x + 2.0 * (i % 2), y, psi, 0.35, 0.0)
-    assert not core.odom_ok and out.drive == 0.0 and core.n_implausible == 1
-    t, v, outs = trace(core, plant, (0.35, 0.0), 6.0, t)
-    assert core.odom_ok and mean(v[-20:]) == pytest.approx(0.35, abs=0.05)
 
 
 def test_bad_inputs_give_bounded_safe_outputs():

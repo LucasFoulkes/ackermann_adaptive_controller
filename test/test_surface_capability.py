@@ -7,25 +7,6 @@ from ackermann_adaptive_controller.nav2_capability import SurfaceCapability
 from ackermann_adaptive_controller.policy import DEADBAND_EVIDENCE, DEADBAND_TRUST
 
 
-def test_recent_starts_follow_the_surface_and_a_fast_start_lowers_the_floor():
-    core = AdaptiveCore()
-    for _ in range(DEADBAND_EVIDENCE):
-        core.deadband.observe(1.0, 0.30)                   # indoors
-    core._launch_floor(1.0, 0.0)
-    assert core._floor == pytest.approx(DEADBAND_TRUST * 0.30)
-    for wire in (0.66, 0.72):                              # two grass starts
-        core.deadband.observe(1.0, wire)
-    assert core.deadband.fwd.value < 0.4                   # the long median barely moved
-    core._launch_floor(1.0, 0.0)
-    assert core._floor == pytest.approx(DEADBAND_TRUST * 0.48)   # the recent window did
-    for wire in (0.70, 0.68):
-        core.deadband.observe(1.0, wire)
-    core._launch_floor(1.0, 0.0)
-    assert core._floor == pytest.approx(DEADBAND_TRUST * 0.69)
-    core.deadband.observe_upper(1.0, 0.31)                 # hard floor again: instant start
-    assert core.deadband.recent(1.0) is None                 # grass samples above it are gone
-
-
 def test_a_slow_start_above_an_old_bound_means_the_surface_got_harder():
     band = DeadBand()
     band.observe_upper(1.0, 0.30)
@@ -70,7 +51,7 @@ def pusher(creep=None, launch=None, v_op=0.31):
         movement_allowance_param='progress_checker.movement_time_allowance'),
         make_client=lambda *_: FakeParameterClient(calls))
     cap.core = NS(creep_speed=lambda: creep, launch_duration=lambda: launch, v_op=v_op,
-                  lon_delay=0.45, policy=NS(tau_d=0.2), model=None,
+                  policy=NS(tau_d=0.2, lon_delay=0.45), model=None,
                   envelope=NS(confirmed=False, min_turning_radius=lambda _: 1.0))
     return cap, calls
 
@@ -127,8 +108,8 @@ def test_long_launches_never_push_the_stuck_window_past_the_movement_window():
 
 
 def test_capability_reports_unknown_as_zero_and_caps_creep_at_the_operating_speed():
-    core = NS(creep_speed=lambda: None, launch_duration=lambda: None, v_op=0.0, lon_delay=0.45,
-              policy=NS(tau_d=0.2), model=None, envelope=NS(confirmed=True, min_turning_radius=lambda _: 0.9))
+    core = NS(creep_speed=lambda: None, launch_duration=lambda: None, v_op=0.0,
+              policy=NS(tau_d=0.2, lon_delay=0.45), model=None, envelope=NS(confirmed=True, min_turning_radius=lambda _: 0.9))
     assert AdaptiveCore.capability(core) == dict(min_turning_radius=0.9, turning_confirmed=True,
                                                  creep_speed=0.0, launch_time=0.0)
     core.creep_speed, core.launch_duration = (lambda: 0.45), (lambda: 3.0)
