@@ -124,8 +124,16 @@ HOLD_OUTLIER_SIGMA = 4.0  # windows this far off the fit are not the car
 HOLD_GATE_AFTER = 10     # windows before the outlier gate applies
 HOLD_SETTLE_MIN = 20     # windows before a hold curve can settle...
 HOLD_CONFIDENT = 0.01    # ...and its hold wire at v_op known this well (wire)
-GROUND_TAU = 0.75        # s: w0 follows what the car does on this ground (once b is known)
+# The ground (w0, once b is known): a scalar Kalman estimate from short windows of rolling.
+GROUND_READ = 0.01       # wire: a window is as long as the odometry noise needs to read the ground this well...
+GROUND_WINDOW_MIN = 0.25  # ...within these (s)
+GROUND_WINDOW_MAX = 1.0
+GROUND_MODEL_SD = 0.02   # wire: what one reading misses by on unchanging ground (model, lag)
+GROUND_SURPRISE = 3.0    # a miss beyond this many expected sd is new ground: taken at once
+GROUND_DRIFT = 1.0e-5    # wire^2/s: how much the ground may wander unseen (0.025 sd a minute)
+GROUND_START_SD = 0.05   # wire: how unsure it is of the ground after a restart
 GROUND_TELL = 0.05       # wire: the log tells each move of w0 this big
+LAG_UNCERTAINTY = 0.05   # s: the throttle delay is known to a candidate step
 ROLL_OVER_BREAKAWAY = 0.7  # prior: rolling needs this fraction of the (derated) breakaway
 
 # -- throttle: starts, reversals, safety -----------------------------------------

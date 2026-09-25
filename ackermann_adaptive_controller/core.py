@@ -188,6 +188,9 @@ class AdaptiveCore:
         self.hold = {1.0: HoldCurve(), -1.0: HoldCurve()}
         self._steady_at = {1.0: float('-inf'), -1.0: float('-inf')}
         self._ground_told = {}                    # w0 last told in the log, per direction
+        self._ground_P = {1.0: GROUND_START_SD ** 2, -1.0: GROUND_START_SD ** 2}   # its variance
+        self._ground_t, self._ground_at = {}, {}  # last reading of it; last window end
+        self._ground_odd = {}                     # sign of the last reading's miss if it was odd, else None
         self.deadband = DeadBand()
         self.lunge = _Window(DEADBAND_EVIDENCE)          # peak speed after breakaway
         self.launch_time = _Window(DEADBAND_EVIDENCE)    # request at rest -> wheels turning
@@ -440,6 +443,7 @@ class AdaptiveCore:
                 c = self._us_cand[i]
                 self._us_cand[i] = u[0] if c is None else c + self.alpha * (u[0] - c)
         self._throttle_window(t, v, back)
+        self._observe_ground(t)
         self._track_stop(t, back[DELAYS.index(self.throttle.lag)])
         if self._us_cand[DELAYS.index(self.lat_delay)] is not None:
             self._us_f = self._us_cand[DELAYS.index(self.lat_delay)]
@@ -659,7 +663,6 @@ class AdaptiveCore:
             for i, w in enumerate(wires):
                 if wire[i] is not None:
                     wire[i] = wire[i] + d * w * (hi - lo) if d * w >= MIN_PUSH else None
-        self._track_ground(d, t_tail - t_head, wire[DELAYS.index(self.throttle.lag)], speed, d * (v_tail - v_head))
         dv = d * (v_tail - v_head) + GRAVITY * climb          # gravity's part removed
         for change in self.throttle.add(wire, t_tail - t_head, speed, dv, d):
             if change[0] == 'lag':
@@ -674,21 +677,79 @@ class AdaptiveCore:
                                     f"{'%.2f' % old if old else 'unknown'} -> {new:.2f} m/s^2 per wire; "
                                     f'speed loop kp {kp:.3f} ki {ki:.3f}'))
 
-    def _track_ground(self, d, span, pushed, speed, dv):
-        """What the car just did says what the ground takes. Over this window
+    def _observe_ground(self, t):
+        """What the car just did says what the ground takes. Over the last
+        stretch of rolling one way with the wire pushing that way all along,
         the wire that would have held its mean speed is its mean wire less
-        what its speed change took (dv / b, b the acceleration per wire); the
-        hold curve's ground term w0 moves toward it with time constant
-        GROUND_TAU: up on grass, back down on the floor, a stop under push
-        included. No hill term: the odometry's pitch drifts on rough ground,
-        and a hill is ground that takes more."""
-        b, curve = self.throttle.b.get(d), self.hold[d]
-        if not b or pushed is None or not span > 0.0 or not curve.count:
+        what its acceleration took (the least-squares slope of the speed / b,
+        b the acceleration per wire, the car's own). The stretch is as long as
+        the odometry's noise needs to read the ground to GROUND_READ: about a
+        quarter second on a floor, most of a second on grass. No hill term:
+        the odometry's pitch drifts on rough ground, and a hill is ground that
+        takes more."""
+        d = self._roll_dir
+        b = self.throttle.b.get(d) if d else None
+        if not (self.rolling and b and self.hold[d].count) or t < self._learning_after:
             return
-        miss = pushed / span - dv / span / b - curve.wire(speed / span, 0.0, 0.0)
-        w0 = curve.fit.theta[0]
-        curve.fit.theta[0] = clamp(w0 + (1.0 - math.exp(-ACCEL_STRIDE / GROUND_TAU)) * miss, 0.0, 1.0)
-        told = self._ground_told.get(d, w0)
+        span = clamp((0.9 * self.noise_v / (b * GROUND_READ)) ** (2.0 / 3.0), GROUND_WINDOW_MIN, GROUND_WINDOW_MAX)
+        if t - self._ground_at.get(d, float('-inf')) < span:
+            return
+        pts = [h for h in self._hist if h[0] >= t - span]
+        if len(pts) < 4 or pts[-1][0] - pts[0][0] < 0.7 * span:
+            return
+        limit = 3.0 * max(self.v_op, 0.3)
+        if any(d * h[1] <= self.still or abs(h[1]) > limit for h in pts):
+            return                             # not rolling that way all along, or an odometry spike
+        wires = [self.command_at(h[0] - self.throttle.lag) for h in pts]
+        if any(u is None or d * u[1] < MIN_PUSH for u in wires):
+            return                             # coasting, braking, cut: not this model
+        tm = sum(h[0] for h in pts) / len(pts)
+        vm = sum(d * h[1] for h in pts) / len(pts)
+        stt = sum((h[0] - tm) ** 2 for h in pts)
+        accel = sum((h[0] - tm) * (d * h[1] - vm) for h in pts) / stt
+        w1 = self.hold[d].params(0.0)[1]
+        held = sum(d * u[1] for u in wires) / len(wires) - accel / b - w1 * vm
+        # How well this stretch reads it: the odometry noise over its length,
+        # and the wire's change over what the throttle delay may be off by.
+        slew = sum((h[0] - tm) * d * u[1] for h, u in zip(pts, wires)) / stt
+        read = (0.9 * self.noise_v / (b * span ** 1.5)) ** 2 + (slew * LAG_UNCERTAINTY) ** 2
+        self._ground_at[d] = t
+        self._update_ground(d, t, held, read + GROUND_MODEL_SD ** 2)
+
+    def _update_ground(self, d, t, seen, r):
+        """One reading of the ground, known to variance r. The ground term w0
+        is a scalar Kalman estimate: a reading within what it expected moves
+        it by little; one that misses by more than GROUND_SURPRISE of what it
+        expected -- what it expected to happen did not -- and is confirmed by
+        the next one missing the same way is new ground, taken at once (its
+        uncertainty opened to the miss), whichever way. One odd reading alone
+        (a bump, an odometry glitch) is not. New ground is under both
+        directions: the other one moves by the same factor, left as unsure as
+        the miss, for its own next reading to confirm."""
+        curve = self.hold[d]
+        g, P = curve.fit.theta[0], self._ground_P[d]
+        last = self._ground_t.get(d)
+        P += GROUND_DRIFT * (t - last if last is not None else 0.0)
+        self._ground_t[d] = t
+        miss = seen - g
+        odd = miss * miss > GROUND_SURPRISE ** 2 * (P + r)
+        before = self._ground_odd.get(d)
+        surprise = odd and before is not None and before == sgn(miss)
+        self._ground_odd[d] = sgn(miss) if odd else None
+        if surprise:
+            P += miss * miss
+        k = P / (P + r)
+        self._set_ground(d, g + k * miss)
+        self._ground_P[d] = (1.0 - k) * P
+        other = self.hold[-d]
+        if surprise and g > 0.0 and other.count:
+            self._set_ground(-d, other.fit.theta[0] * self.hold[d].fit.theta[0] / g)
+            self._ground_P[-d] = max(self._ground_P[-d], miss * miss)
+
+    def _set_ground(self, d, w0):
+        curve = self.hold[d]
+        told = self._ground_told.get(d, curve.fit.theta[0])
+        curve.fit.theta[0] = clamp(w0, 0.0, 1.0)
         if abs(curve.fit.theta[0] - told) >= GROUND_TELL:
             self.events.append((f"ground ({'forward' if d > 0 else 'reverse'})",
                                 f'rolling takes {told:.2f} -> {curve.fit.theta[0]:.2f} wire'))
@@ -707,7 +768,7 @@ class AdaptiveCore:
         if self.now < self._learning_after or not self.rolling:
             return False
         d = sgn(self.v_fast)
-        if not d or self.now - self._steady_at[d] < HOLD_STRIDE:
+        if not d or self.now - self._steady_at[d] < HOLD_STRIDE or self.throttle.b.get(d):
             return False
         window = [h for h in self._hist if h[0] >= self.now - HOLD_WINDOW]
         if len(window) < 8 or window[-1][0] - window[0][0] < 0.8 * HOLD_WINDOW:

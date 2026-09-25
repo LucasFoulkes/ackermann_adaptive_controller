@@ -75,3 +75,28 @@ def test_back_on_the_floor_it_learns_the_ground_takes_less():
         assert max(v) < 0.4 * 1.3 + 0.1                     # no lunge
         assert moving_stops(v, 1.0) == 0
         assert mean(v[-40:]) == pytest.approx(0.4, abs=0.05)
+
+
+def test_a_grass_profile_on_the_floor_lurches_once_not_every_leg():
+    """What happened on 2026-09-24: the profile the grass run left behind
+    (rolling 0.40 forward, 0.48 reverse), a restart on the floor, and Nav2's
+    short legs both ways. The old controller lurched every other leg and
+    never learned the floor there (its windows need long clean pushes)."""
+    core, plant = AdaptiveCore(Policy(launch_effort_limit=0.85)), RobotPlant()
+    t = settle_sense(core, plant)
+    for _ in range(3):
+        t = stop_go(core, plant, t, (0.3, 0.5, -0.3, 0.4, -0.45, 0.35))
+    saved = core.state()
+    saved['throttle']['fwd']['theta'][0], saved['throttle']['rev']['theta'][0] = 0.40, 0.48
+    core, plant = AdaptiveCore(Policy(launch_effort_limit=0.85)), RobotPlant()
+    assert core.load_state(saved)
+    t = settle_sense(core, plant)
+    peaks = []
+    for i in range(16):
+        cmd = 0.4 if i % 2 == 0 else -0.38
+        t, v, _ = trace(core, plant, (cmd, 0.0), 1.8, t)
+        peaks.append(max(abs(x) for x in v) / abs(cmd))
+        t, _, _ = trace(core, plant, (0.0, 0.0), 0.6, t)
+    assert max(peaks[6:]) < 1.1                                   # the lurching is over within a few legs
+    for d, v in ((1.0, 0.4), (-1.0, 0.38)):
+        assert core.hold_wire(d, v) == pytest.approx(truth(plant, v, d), abs=0.06)   # the floor, learned

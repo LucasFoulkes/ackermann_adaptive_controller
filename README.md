@@ -93,14 +93,21 @@ what was settled.
   acceleration differenced and no delay to identify. Priors come from that
   direction's own breakaway. A PI loop (`kp_v`, `ki_v`) corrects around it.
   A curve settles once it knows the hold wire at `v_op` to `HOLD_CONFIDENT`
-  (its confidence is saved); settled windows only check it. The ground term
-  w0 follows the ground all the time once b is known: every window of
-  driving with the wire pushing (a stop under push included) says the wire
-  that would have held its mean speed, wire - speed change / b, and w0 moves
-  toward it with `GROUND_TAU` -- up on grass, back down on the floor. No hill
-  term there: the odometry's pitch drifted 15 deg on grass (the accelerometer
-  said level), and a hill is ground that takes more. The ground changing is
-  logged ("ground (forward): rolling takes 0.20 -> 0.39 wire").
+  (its confidence is saved); settled windows only check it. Once b is known the
+  steady-window fit stops (w1 and kg keep what it learned) and the
+  ground term w0 is the ground's, a scalar Kalman estimate: every short
+  stretch of rolling with the wire pushing (as long as the odometry noise
+  needs to read it to `GROUND_READ`: ~0.25 s on a floor, most of a second on
+  grass) says the wire that would have held its speed, wire - acceleration / b
+  - w1|v|. A reading within what the estimate expected moves it by little;
+  two in a row that miss the same way by more than `GROUND_SURPRISE` of what
+  it expected are new ground, taken at once (one odd reading -- a bump, an
+  odometry glitch -- is not), and the other travel direction moves by the
+  same factor. What the car expected to happen did not: adapt. Up on grass,
+  back down on the floor, a stop under push included. No hill term there: the
+  odometry's pitch drifted 15 deg on grass (the accelerometer said level), and
+  a hill is ground that takes more. The ground changing is logged ("ground
+  (forward): rolling takes 0.20 -> 0.39 wire").
 - Starts: the median wire that broke the car free from rest, per direction
   (the last few starts follow the current surface). A start begins at
   `DEADBAND_TRUST` of it, never under what the ground takes to keep rolling
