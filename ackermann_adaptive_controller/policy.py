@@ -59,6 +59,9 @@ GRAVITY = 9.81
 T_SENSE = 2.0            # s at rest measuring odometry noise
 SENSOR_TAU = 0.30        # s, smoothing of psidot and the pitch (grade)
 V_FB_TAU = 0.10          # s, speed filter for feedback
+NOISE_SPAN = 1.0         # s of speed the odometry's noise now is read from
+MOTION_SIGMAS = 3.0      # motion: a mean speed this many of its own noise sd from rest...
+MOTION_WINDOW_MAX = 1.0  # ...averaged over as long as that takes, at most this (s)
 GATE_FLOOR_FRAC = 0.35   # motion gate: 10 sigma of rest noise, clamped into these x v_op
 GATE_CAP_FRAC = 0.45
 SLOPE_SKIP = 0.035       # sin(grade) over which starts are not surface evidence
@@ -121,9 +124,8 @@ HOLD_OUTLIER_SIGMA = 4.0  # windows this far off the fit are not the car
 HOLD_GATE_AFTER = 10     # windows before the outlier gate applies
 HOLD_SETTLE_MIN = 20     # windows before a hold curve can settle...
 HOLD_CONFIDENT = 0.01    # ...and its hold wire at v_op known this well (wire)
-STALL_SURPRISES = 3      # stops under a curve's own hold wire, motion wanted, before it learns
-                         # again: the ground changed so much no steady window can form
-STALL_LOOKBACK = 1.0     # s of wire before a stop that must have pushed at least the curve
+GROUND_TAU = 0.75        # s: w0 follows what the car does on this ground (once b is known)
+GROUND_TELL = 0.05       # wire: the log tells each move of w0 this big
 ROLL_OVER_BREAKAWAY = 0.7  # prior: rolling needs this fraction of the (derated) breakaway
 
 # -- throttle: starts, reversals, safety -----------------------------------------

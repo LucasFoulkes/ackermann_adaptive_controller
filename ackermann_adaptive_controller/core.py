@@ -13,7 +13,9 @@ Only what can be observed directly is learned:
   throttle   |wire| that holds a speed, per travel direction:
              hold = w0 + w1*|v| + kg*climb      (climb = sin of the uphill pitch)
              from windows with no net acceleration (the mean wire held the
-             mean speed), so no acceleration is differenced;
+             mean speed), so no acceleration is differenced; once the
+             acceleration per wire is known, w0 follows the ground from
+             every window of driving (wire - speed change / b);
              and the breakaway wire per direction, from starts.
   steering   curvature = a0[cell]*qs + a1 + a2*qs*v^2, cell = travel dir x side,
              by RLS on settled samples, inverted through a published copy that
@@ -74,7 +76,6 @@ class HoldCurve:
         self._open()
         self.resid_var = HOLD_RESID_SD ** 2
         self.belief = Belief()
-        self.stalls = 0              # stops under this curve's wire since it last held
 
     def _open(self):
         self.fit.P = [[HOLD_P0[i] if i == j else 0.0 for j in range(3)] for i in range(3)]
@@ -120,28 +121,10 @@ class HoldCurve:
             return False, None
         if not self.fit.update(phi, wire, 1.0):
             return False, event
-        self.stalls = 0
         self.resid_var = max(0.9 * self.resid_var + 0.1 * r * r, 0.01 ** 2)
         if event is None:
             event = self.belief.observe(z, self.confident(v_op))
         return True, event
-
-    def stalled(self, w0_target):
-        """The car came to rest under at least this curve's own hold wire
-        while motion was wanted. STALL_SURPRISES of them (no steady window
-        between) mean the ground changed too much for any steady window to
-        form: learn again, from at least ``w0_target`` (what the stalls or
-        the latest starts say rolling needs). Returns True when it re-opened."""
-        self.stalls += 1
-        if self.stalls < STALL_SURPRISES:
-            return False
-        self.stalls = 0
-        if finite(w0_target):
-            self.fit.theta[0] = clamp(max(self.fit.theta[0], w0_target), 0.0, 1.0)
-        if self.belief.settled:
-            self.belief.reopen()
-        self._open()
-        return True
 
     def state(self):
         return {'theta': list(self.fit.theta), 'count': int(self.count),
@@ -187,7 +170,11 @@ class AdaptiveCore:
 
         # Measured signals.
         self.twist = TwistEstimator()
-        self.v = self.v_fb = self.v_fast = 0.0
+        self.v = self.v_fb = self.v_fast = self.v_seen = 0.0
+        self.noise_v = 0.0                        # odometry speed noise over the last second
+        self._v_recent = deque()                  # (t, v) over MOTION_WINDOW_MAX
+        self._d2 = deque()                        # (t, |second difference of the speed|)
+        self.motion_window = 0.0
         self.psidot = 0.0
         self.grade = 0.0       # sin(nose-down pitch): gravity pushes forward by G*grade
         self._hist = deque(maxlen=512)            # (t, v, grade)
@@ -200,6 +187,7 @@ class AdaptiveCore:
         # Throttle: hold curves and breakaway, per travel direction.
         self.hold = {1.0: HoldCurve(), -1.0: HoldCurve()}
         self._steady_at = {1.0: float('-inf'), -1.0: float('-inf')}
+        self._ground_told = {}                    # w0 last told in the log, per direction
         self.deadband = DeadBand()
         self.lunge = _Window(DEADBAND_EVIDENCE)          # peak speed after breakaway
         self.launch_time = _Window(DEADBAND_EVIDENCE)    # request at rest -> wheels turning
@@ -522,6 +510,7 @@ class AdaptiveCore:
         self._hist.append((t, v, self.grade))
         self.v_fb += (v - self.v_fb) * (1.0 - math.exp(-dt / V_FB_TAU))
         self.v_fast += (v - self.v_fast) * (1.0 - math.exp(-dt / 0.08))
+        self._see_motion(t, v)
         if self._lunge_until is not None:
             self._lunge_peak = max(self._lunge_peak, abs(self.v_fast))
             if self.now >= self._lunge_until:
@@ -532,7 +521,7 @@ class AdaptiveCore:
             # Two ticks over the gate, with a wire on or motion asked for:
             # parked odometry jitter is not a start.
             driven = abs(cmd_v) > self.stall_cmd_min or (self._cmd_hist and self._cmd_hist[-1][2] != 0.0)
-            self._roll_run = self._roll_run + 1 if abs(self.v_fast) > 0.6 * self.gate_d and driven else 0
+            self._roll_run = self._roll_run + 1 if abs(self.v_seen) > 0.6 * self.gate_d and driven else 0
             if self._roll_run >= 2:
                 self._breakaway(t, v)
             return
@@ -540,7 +529,6 @@ class AdaptiveCore:
             self._still_since = t if self._still_since is None else self._still_since
             if t - self._still_since > 0.3:
                 self.rolling = False
-                self._check_stall(cmd_v)
         else:
             self._still_since = None
         d = sgn(self.v_fast)
@@ -548,6 +536,34 @@ class AdaptiveCore:
             if self._roll_dir:
                 self._dir_since = self.now     # a direction change is a transient for steering
             self._roll_dir = d
+
+    def _see_motion(self, t, v):
+        """The speed the odometry can vouch for, v_seen: on a quiet floor the
+        sample itself; where the body rocks on its tyres under throttle (grass:
+        +-0.1 m/s sd, sign flipping every frame, wheels still) the mean over as
+        long as the noise of the last second needs to come under a third of
+        the motion gate. The noise is read from second differences of the
+        speed, which a steady acceleration does not reach."""
+        self._v_recent.append((t, v))
+        while self._v_recent[0][0] < t - MOTION_WINDOW_MAX:
+            self._v_recent.popleft()
+        if len(self._v_recent) >= 3:
+            a, b, c = (self._v_recent[i][1] for i in (-3, -2, -1))
+            self._d2.append((t, abs(c - 2.0 * b + a)))
+        while self._d2 and self._d2[0][0] < t - NOISE_SPAN:
+            self._d2.popleft()
+        spread = statistics.median(d for _, d in self._d2) / (0.6745 * math.sqrt(6.0)) if len(self._d2) >= 5 else 0.0
+        self.noise_v = max(self.sigma_v, spread)
+        gate = max(0.6 * self.gate_d, 1e-3)
+        self.motion_window = min(self.dt * (MOTION_SIGMAS * self.noise_v / gate) ** 2, MOTION_WINDOW_MAX)
+        recent = [s for u, s in self._v_recent if u > t - self.motion_window] or [v]
+        self.v_seen = sum(recent) / len(recent)
+
+    @property
+    def seen_still(self):
+        """|v_seen| under this is rest as far as the odometry can tell."""
+        n = max(self.motion_window / max(self.dt, 1e-3), 1.0)
+        return max(self.still, MOTION_SIGMAS * self.noise_v / math.sqrt(n))
 
     def _breakaway(self, t, v):
         """The wheels just broke free. If the car was at rest shortly before
@@ -562,7 +578,7 @@ class AdaptiveCore:
             self.launch_time.add(now - self._start_since)
         self._start_since = None
         self._roll_since = self._dir_since = now
-        self._roll_dir = d = sgn(self.v_fast) or 1.0
+        self._roll_dir = d = sgn(self.v_seen) or 1.0
         self._still_since = None
         u = self.command_at(now - self.throttle.lag)
         from_rest = any(abs(h[1]) < self.still for h in self._hist if h[0] >= now - 1.5)
@@ -572,38 +588,6 @@ class AdaptiveCore:
             flat = abs(u[1]) - kg * self.climb(d)
             slow = self._wire_on_since is not None and t - self._wire_on_since > DEADBAND_SLOW_START
             (self.deadband.observe if slow else self.deadband.observe_upper)(d, flat)
-
-    def _check_stall(self, cmd_v):
-        """The car just came to rest. If motion that way was still wanted and
-        the wire (as it acted) pushed at least the hold curve's own wire for
-        the request all along, the curve is too low for this ground."""
-        d = self._roll_dir
-        if not d or abs(cmd_v) <= self.stall_cmd_min or sgn(cmd_v) != d or self.now < self._learning_after:
-            return
-        lag = self.throttle.lag
-        recent = [h for h in self._hist if h[0] >= self.now - STALL_LOOKBACK]
-        wires = [self.command_at(h[0] - lag) for h in recent]
-        need = self.hold_wire(d, min(abs(cmd_v), self.v_op or abs(cmd_v)), self.climb(d))
-        if len(wires) < 3 or any(u is None or u[1] * d < need for u in wires):
-            return
-        curve = self.hold[d]
-        # Where it should be: with the acceleration per wire known, the car
-        # slowing at a under the wire W says hold = W - a/b at those speeds;
-        # otherwise what the latest starts say rolling needs.
-        b = self.throttle.b.get(d)
-        target = ROLL_OVER_BREAKAWAY * (self.breakaway(d) or 0.0)
-        span = recent[-1][0] - recent[0][0]
-        if b and span > 0.3:
-            pushed = sum(d * u[1] for u in wires) / len(wires)
-            slowing = d * (recent[-1][1] - recent[0][1]) / span
-            mean_v = sum(abs(h[1]) for h in recent) / len(recent)
-            w0, w1, kg = curve.params(0.0)
-            target = pushed - slowing / b - w1 * mean_v - kg * self.climb(d)
-        if curve.stalled(target):
-            w0, w1, _ = curve.params(0.0)
-            self.events.append((f"hold curve ({'forward' if d > 0 else 'reverse'})",
-                                f'stopped {STALL_SURPRISES} times under its own hold wire; learning again '
-                                f'from {w0:.3f} + {w1:.3f}|v|'))
 
     def _track_stop(self, t, u):
         """From the wire being cut (coast) or turned against the motion
@@ -675,6 +659,7 @@ class AdaptiveCore:
             for i, w in enumerate(wires):
                 if wire[i] is not None:
                     wire[i] = wire[i] + d * w * (hi - lo) if d * w >= MIN_PUSH else None
+        self._track_ground(d, t_tail - t_head, wire[DELAYS.index(self.throttle.lag)], speed, d * (v_tail - v_head))
         dv = d * (v_tail - v_head) + GRAVITY * climb          # gravity's part removed
         for change in self.throttle.add(wire, t_tail - t_head, speed, dv, d):
             if change[0] == 'lag':
@@ -688,6 +673,27 @@ class AdaptiveCore:
                 self.events.append((f"acceleration ({'forward' if direction > 0 else 'reverse'})",
                                     f"{'%.2f' % old if old else 'unknown'} -> {new:.2f} m/s^2 per wire; "
                                     f'speed loop kp {kp:.3f} ki {ki:.3f}'))
+
+    def _track_ground(self, d, span, pushed, speed, dv):
+        """What the car just did says what the ground takes. Over this window
+        the wire that would have held its mean speed is its mean wire less
+        what its speed change took (dv / b, b the acceleration per wire); the
+        hold curve's ground term w0 moves toward it with time constant
+        GROUND_TAU: up on grass, back down on the floor, a stop under push
+        included. No hill term: the odometry's pitch drifts on rough ground,
+        and a hill is ground that takes more."""
+        b, curve = self.throttle.b.get(d), self.hold[d]
+        if not b or pushed is None or not span > 0.0 or not curve.count:
+            return
+        miss = pushed / span - dv / span / b - curve.wire(speed / span, 0.0, 0.0)
+        w0 = curve.fit.theta[0]
+        curve.fit.theta[0] = clamp(w0 + (1.0 - math.exp(-ACCEL_STRIDE / GROUND_TAU)) * miss, 0.0, 1.0)
+        told = self._ground_told.get(d, w0)
+        if abs(curve.fit.theta[0] - told) >= GROUND_TELL:
+            self.events.append((f"ground ({'forward' if d > 0 else 'reverse'})",
+                                f'rolling takes {told:.2f} -> {curve.fit.theta[0]:.2f} wire'))
+            told = curve.fit.theta[0]
+        self._ground_told[d] = told
 
     # -- learning ------------------------------------------------------------------------
 
@@ -915,9 +921,14 @@ class AdaptiveCore:
         if not want:
             self.mode, self.iv, self._start_since = 'stop', 0.0, None
             return us, 0.0
-        # Raw speed against the rest threshold: every tick of filter lag here
-        # is a tick of launch ramp past the breakaway.
-        moving = sgn(self.v) if abs(self.v) > self.still else 0.0
+        # The speed the odometry vouches for against the rest threshold (on a
+        # quiet floor the raw sample: every tick of filter lag here is a tick
+        # of launch ramp past the breakaway). A car at rest pushed one way
+        # does not move the other: seeming to, unless the motion latch has it
+        # rolling that way, is the body rocking.
+        moving = sgn(self.v_seen) if abs(self.v_seen) > self.seen_still else 0.0
+        if moving == -want and not (self.rolling and self._roll_dir == moving):
+            moving = 0.0
         if moving and moving != want:
             # Wrong way: to rest, then the pause at neutral. Coast when that
             # gets the car going the other way sooner (learned, Stopping): the
@@ -945,9 +956,11 @@ class AdaptiveCore:
                 self._start_since = self.now
             self.mode, self.iv = 'start', 0.0
             # Begin under the breakaway (its samples read high: the ramp was
-            # past it by the time motion was seen), plus the climb share.
+            # past it by the time motion was seen), plus the climb share, and
+            # never under what this ground takes to keep the car rolling.
             band = self.breakaway(want)
-            begin = (DEADBAND_TRUST * band if band else p.launch_floor) + self.hold[want].params(0.0)[2] * climb
+            begin = max((DEADBAND_TRUST * band if band else p.launch_floor) + self.hold[want].params(0.0)[2] * climb,
+                        self.hold_wire(want, 0.0, climb))
             stuck = max(0.0, self.now - self._start_since - p.lon_delay - p.tau_d)
             cap = p.launch_effort_limit or LAUNCH_CAP
             return us, want * min(cap, begin + LAUNCH_RAMP * stuck)

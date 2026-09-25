@@ -40,6 +40,10 @@ class Plant:
     pitch_bias = 0.0  # visual-odometry pitch drift, radians
     rev_drive_scale = 1.0  # throttle gain multiplier for qd < 0 (an ESC's reverse)
     odom_latency = 0.0  # s the reported pose lags the vehicle (VO pipeline)
+    sway = 0.0        # m sd: the body rocks on its tyres under throttle (grass) and
+                      # the camera with it: frame-to-frame jitter in the reported
+                      # position (on grass the speed read +-0.1 m/s sd, its sign
+                      # flipping ~10 times a second, with the wheels still)
     stamped = False   # True: odometry carries its capture stamp and arrives
                       # odom_latency later; delivered commands are stamped on
                       # arrival (the robot: VO stamps, the Pico's acknowledgments)
@@ -92,7 +96,8 @@ class Plant:
 
     def _reported(self):
         """(x, y, z, psi, pitch) as odometry reports it now: odom_latency old."""
-        now = (self.x, self.y, self.z, self.psi, self.theta)
+        s = self.rng.gauss(0.0, self.sway * min(abs(self.qd) / 0.5, 1.0)) if self.sway else 0.0
+        now = (self.x + s * math.cos(self.psi), self.y + s * math.sin(self.psi), self.z, self.psi, self.theta)
         if self.odom_latency:
             hist = self.__dict__.setdefault('_hist', deque())
             hist.append((self.t, now))

@@ -93,13 +93,23 @@ what was settled.
   acceleration differenced and no delay to identify. Priors come from that
   direction's own breakaway. A PI loop (`kp_v`, `ki_v`) corrects around it.
   A curve settles once it knows the hold wire at `v_op` to `HOLD_CONFIDENT`
-  (its confidence is saved); settled windows only check it. Stopping
-  `STALL_SURPRISES` times under its own hold wire while motion is wanted
-  also re-opens it (new ground: no steady window can form), raised to what
-  the stalls say rolling needs (with b) or the latest starts (without).
+  (its confidence is saved); settled windows only check it. The ground term
+  w0 follows the ground all the time once b is known: every window of
+  driving with the wire pushing (a stop under push included) says the wire
+  that would have held its mean speed, wire - speed change / b, and w0 moves
+  toward it with `GROUND_TAU` -- up on grass, back down on the floor. No hill
+  term there: the odometry's pitch drifted 15 deg on grass (the accelerometer
+  said level), and a hill is ground that takes more. The ground changing is
+  logged ("ground (forward): rolling takes 0.20 -> 0.39 wire").
 - Starts: the median wire that broke the car free from rest, per direction
   (the last few starts follow the current surface). A start begins at
-  `DEADBAND_TRUST` of it and ramps until the car moves. The lunge after
+  `DEADBAND_TRUST` of it, never under what the ground takes to keep rolling
+  (w0), and ramps until the car moves. Motion is the speed the odometry can
+  vouch for: the sample on a quiet floor; on grass, where the body rocks on
+  its tyres under throttle (+-0.1 m/s sample to sample, wheels still), the
+  mean over as long as the last second's noise needs (`MOTION_*`). A car at
+  rest pushed one way that seems to move the other is rocking: it brakes for
+  a wrong way only when the motion latch has it rolling that way. The lunge after
   breakaway and the time to get moving are the surface capability published
   on `~/capability`.
 - Grade: the climb term uses the gravity-leveled odometry pitch, so a hill is
@@ -126,8 +136,7 @@ what was settled.
 - Speed loop gains: from b and the loop's dead time (throttle lag, measured
   odometry age, the feedback filter), SIMC for an integrating plant with a
   closed-loop time `SIMC_TC` dead times; the policy's `kp_v`/`ki_v` until b
-  is known. With b, a stall also says how far the hold curve is off:
-  hold = wire - deceleration / b.
+  is known.
 
 The actuator time constants (`tau_s`, `tau_d`) and the start timings are
 fixed (profile or parameters).

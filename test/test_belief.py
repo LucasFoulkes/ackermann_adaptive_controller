@@ -40,7 +40,7 @@ def steady(core, plant, t, speeds, on=10.0, off=3.0, w=0.0):
     return t
 
 
-def test_a_settled_hold_curve_holds_still_and_notices_new_ground():
+def test_a_settled_hold_curve_holds_still_and_follows_new_ground():
     core, plant = AdaptiveCore(), RobotPlant()
     t = settle_sense(core, plant)
     t = steady(core, plant, t, (0.3, 0.45, 0.35, 0.4, 0.3, 0.5, 0.35, 0.4))
@@ -48,12 +48,13 @@ def test_a_settled_hold_curve_holds_still_and_notices_new_ground():
     assert curve.belief.settled
     frozen = list(curve.fit.theta)
     t = steady(core, plant, t, (0.35, 0.45), on=15.0)
-    assert curve.fit.theta == frozen                        # the same car: nothing moves
+    assert curve.fit.theta == pytest.approx(frozen, abs=0.02)   # the same car and ground: it stays put
+    before = core.hold_wire(1.0, 0.35)
     plant.kinetic *= 1.6                                     # soft ground: harder to roll...
     plant.static *= 1.6                                      # ...and to break free
     t = steady(core, plant, t, (0.35,) * 3)
-    assert not curve.belief.settled                          # "this is weird": learning again
-    assert any(what == 'hold curve (forward)' and 'stopped 3 times' in msg for what, msg in core.events)
+    assert core.hold_wire(1.0, 0.35) > before + 0.1          # it follows the ground
+    assert any(what == 'ground (forward)' for what, _ in core.events)
 
 
 def test_new_ground_is_relearned():
