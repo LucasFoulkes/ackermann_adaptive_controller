@@ -72,6 +72,7 @@ class AdaptiveCore:
             raise ValueError('launch_effort_limit must be between zero and one')
         self.phase, self.phase_t0 = SENSE, None
         self.now, self.dt = 0.0, 0.1
+        self._launched_at = -math.inf
 
         # Measured signals.
         self.twist = TwistEstimator()
@@ -989,10 +990,22 @@ class AdaptiveCore:
         # Rolling the asked way: hold this speed on this ground, and close the
         # gap to the speed the car will have when this command lands in about
         # PRED_T (b rounded up: a gain that assumes a stronger car is gentler).
+        if self.mode == 'start':
+            self._launched_at = self.now      # just broke away from rest
         self.mode = 'drive'
         self._hold_wire = self.hold_wire(want, cmd_v)
         self._v_pred = sp = self.predicted_speed()
         u = self._hold_wire + (abs(cmd_v) - want * sp) / (B_MARGIN * self.b[want] * PRED_T)
+        # Just after breaking away, predicted past the request: propulsion off
+        # until it is not. A start that had to push hard (breakaway takes about
+        # twice the rolling wire on this car) still has that push in flight,
+        # and the hold can be one a stuck start raised; the gap term is too
+        # gentle to undo either, and the overspeed net acts on measured speed,
+        # an odometry delay late. Only then: in steady driving a prediction
+        # that runs high is the ground still being learned (grass takes more).
+        if (self.now - self._launched_at < LAUNCH_GUARD_T
+                and want * sp > abs(cmd_v) * (1.0 + PREDICTED_OVERSHOOT)):
+            u = 0.0
         return us, want * clamp(u, 0.0, 1.0)
 
     def _stall_check(self, cmd_v, t):

@@ -142,10 +142,9 @@ def test_it_stops_and_pauses_at_neutral_before_reversing():
     assert mean(v[-20:]) == pytest.approx(-0.3, abs=0.05)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'known limit: the grade is filtered (0.3 s) and the loop is slow, so an 8 deg ramp '
-    'entered over 0.5 m overshoots to ~0.8 m/s at the transitions (no stall, no runaway)'))
-@pytest.mark.parametrize('deg', [8.0, -8.0])
+@pytest.mark.parametrize('deg', [8.0, pytest.param(-8.0, marks=pytest.mark.xfail(strict=True, reason=(
+    'known limit: the grade is filtered (0.3 s) and the loop is slow, so going down an 8 deg '
+    'ramp entered over 0.5 m overshoots to ~1 m/s (no stall, no runaway)')))])
 def test_holds_speed_over_a_ramp_and_the_hill_is_not_learned_as_the_floor(deg):
     core, plant = AdaptiveCore(), RobotPlant()
     t = settle_sense(core, plant)
@@ -170,3 +169,22 @@ def test_the_overspeed_net_takes_propulsion_off():
     t, v, outs = trace(core, plant, (0.3, 0.0), 8.0, t)
     assert core.n_overspeed >= 1
     assert max(v) < 1.3
+
+
+@pytest.mark.parametrize('static', [1.3, 2.0])
+def test_starts_do_not_lunge_when_breakaway_takes_far_more_than_rolling(static):
+    """The robot breaks away at about twice the wire it rolls on (2026-09-26:
+    0.4-0.6 to start, about 0.2 to roll) and its odometry is 0.09 s late.
+    A start that had to push harder must not carry that push into rolling:
+    once learned, no start runs past the request (as the reverse test's no-lunge)."""
+    core, plant = AdaptiveCore(), RobotPlant()
+    plant.static, plant.odom_latency, plant.stamped = static, 0.09, True
+    t = settle_sense(core, plant)
+    peaks = []
+    for _ in range(5):
+        for request in (0.4, -0.38):
+            t, v, _ = trace(core, plant, (request, 0.0), 5.0, t)
+            peaks.append((request, max(v) if request > 0 else -min(v)))
+            t, _, _ = trace(core, plant, (0.0, 0.0), 3.0, t)
+    late = [p/abs(r) for r, p in peaks[4:]]              # after two starts each way
+    assert max(late) < 1.3 + 0.1/0.38, peaks

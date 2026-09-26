@@ -135,6 +135,8 @@ BRAKE_GAIN = 0.5         # wire per m/s while braking to a reversal (when coasti
 BRAKE_MAX = 0.3
 STALL_CMD_FRAC = 0.15    # |cmd| above this x v_op means "motion wanted"
 STALL_TIME = 0.6         # s wanted-but-not-moving before "stalled" (reported)
+PREDICTED_OVERSHOOT = 0.1   # just after breakaway, predicted speed past the request by this
+LAUNCH_GUARD_T = 2.5        # fraction takes propulsion off, for this long (s) after rolling began
 OVERSPEED_RATIO = 1.5    # measured speed over this x request (plus the margin)
 OVERSPEED_MARGIN_FRAC = 0.3   # x v_op: takes propulsion off until back under. A net for
                               # runaways; any tighter it cuts every approach of an unlearned
