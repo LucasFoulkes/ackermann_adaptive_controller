@@ -1,5 +1,5 @@
 """Real driving replayed through the learner (robot bag, 2026-09-23): the
-hold curves it learns are physically sane, and nothing collapses. The old
+ground it learns is physically sane, and nothing collapses. The old
 dynamic-model learner drove its throttle gain to ~0.1 on driving like this."""
 import gzip
 import json
@@ -27,12 +27,9 @@ def replay():
     return core
 
 
-def test_the_real_drive_teaches_sane_hold_curves_and_nothing_collapses():
+def test_the_real_drive_teaches_a_sane_ground_and_nothing_collapses():
     core = replay()
-    fwd, rev = core.hold[1.0], core.hold[-1.0]
-    assert fwd.count + rev.count > 0, 'learned nothing from 4 minutes of driving'
     for d in (1.0, -1.0):
         w = core.hold_wire(d, 0.3)
-        assert 0.05 < w < 0.5, (d, w, core.hold[d].state())
-    print('replay:', {k: core.hold[d].state() for k, d in (('fwd', 1.0), ('rev', -1.0))},
-          'breakaway', core.breakaway(1.0), core.breakaway(-1.0))
+        assert 0.1 < w < 0.5, (d, w, core.ground(d), core.b[d])
+    print('replay: ground', core._g, 'b', core.b, 'k', core._k, 'delay', core._glag)

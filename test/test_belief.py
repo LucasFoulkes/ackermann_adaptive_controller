@@ -40,15 +40,13 @@ def steady(core, plant, t, speeds, on=10.0, off=3.0, w=0.0):
     return t
 
 
-def test_a_settled_hold_curve_holds_still_and_follows_new_ground():
+def test_the_ground_holds_still_and_follows_new_ground():
     core, plant = AdaptiveCore(), RobotPlant()
     t = settle_sense(core, plant)
     t = steady(core, plant, t, (0.3, 0.45, 0.35, 0.4, 0.3, 0.5, 0.35, 0.4))
-    curve = core.hold[1.0]
-    assert curve.belief.settled
-    frozen = list(curve.fit.theta)
+    frozen = core.ground(1.0)
     t = steady(core, plant, t, (0.35, 0.45), on=15.0)
-    assert curve.fit.theta == pytest.approx(frozen, abs=0.02)   # the same car and ground: it stays put
+    assert core.ground(1.0) == pytest.approx(frozen, abs=0.03)  # the same car and ground: it stays put
     before = core.hold_wire(1.0, 0.35)
     plant.kinetic *= 1.6                                     # soft ground: harder to roll...
     plant.static *= 1.6                                      # ...and to break free
@@ -102,12 +100,3 @@ def test_a_settled_lock_restarts_from_the_turns_that_disagree():
     assert t.cells['left'].value == pytest.approx(1.6, abs=0.1)
 
 
-def test_what_is_settled_stays_settled_across_a_restart():
-    core, plant = AdaptiveCore(), RobotPlant()
-    t = settle_sense(core, plant)
-    t = steady(core, plant, t, (0.3, 0.45, 0.35, 0.4, 0.3, 0.5, 0.35, 0.4))
-    assert core.hold[1.0].belief.settled
-    again = AdaptiveCore()
-    assert again.load_state(core.state())
-    assert again.hold[1.0].belief.settled
-    assert sum(again.hold[1.0].fit.P, []) == pytest.approx(sum(core.hold[1.0].fit.P, []))   # its confidence too

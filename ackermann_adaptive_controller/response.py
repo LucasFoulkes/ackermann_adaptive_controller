@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from .belief import Belief
 from .math_utils import finite, clamp, sgn, sane_gain_cells
-from .policy import (DEADBAND_EVIDENCE, DEADBAND_MAX, DEADBAND_TRUST, LOCK_EVIDENCE,
+from .policy import (LOCK_EVIDENCE,
                      LOCK_QS, SPAN_FLOOR)
 
 
@@ -215,100 +215,4 @@ class TurningLimit:
         for key in self.KEYS:
             if isinstance(beliefs, dict):
                 self.beliefs[key].load(beliefs.get(key))
-        return True
-
-
-class DeadBand:
-    """Throttle below which the wheels do not turn, learned from starts.
-
-    A SLOW start (wheels turning DEADBAND_SLOW_START after the wire came
-    on) measures the breakaway; a fast one only bounds it from above. Per
-    direction: long medians of both, plus the last few starts of each
-    (``recent``), which is the surface under the wheels right now -- grass
-    needed 0.6-0.8 wire while the long median still said 0.33.
-    """
-
-    def __init__(self):
-        w = lambda: _Window(DEADBAND_EVIDENCE, span=4)
-        r = lambda: deque(maxlen=DEADBAND_EVIDENCE)
-        self.fwd, self.rev, self.fwd_ub, self.rev_ub = w(), w(), w(), w()
-        self.fwd_recent, self.rev_recent, self.fwd_recent_ub, self.rev_recent_ub = r(), r(), r(), r()
-
-    def _pick(self, direction, name):
-        return getattr(self, ('fwd' if direction > 0.0 else 'rev') + name)
-
-    def observe(self, direction, wire):
-        """A slow start: the |wire| that broke the wheels free."""
-        if direction == 0.0 or not finite(wire) or not 0.0 < wire <= 1.0:
-            return False
-        self._pick(direction, '').add(wire)
-        self._pick(direction, '_recent').append(wire)
-        ub = self._pick(direction, '_recent_ub')
-        for v in [v for v in ub if v < wire]:   # the surface got harder
-            ub.remove(v)
-        return True
-
-    def observe_upper(self, direction, wire):
-        """A fast start: the band is below this |wire|."""
-        if direction == 0.0 or not finite(wire) or not 0.0 < wire <= 1.0:
-            return False
-        self._pick(direction, '_ub').add(wire)
-        self._pick(direction, '_recent_ub').append(wire)
-        slow = self._pick(direction, '_recent')
-        for v in [v for v in slow if v > wire]:  # the surface got easier
-            slow.remove(v)
-        return True
-
-    def raw(self, direction):
-        """Breakaway estimate: slow-start median, else the smallest of
-        enough fast-start bounds, else None."""
-        w, ub = self._pick(direction, ''), self._pick(direction, '_ub')
-        if w.confirmed:
-            return w.value
-        return min(ub.vals) if ub.confirmed else None
-
-    def value(self, direction):
-        """Derated breakaway: never enough to move the car on its own."""
-        r = self.raw(direction)
-        return 0.0 if r is None else clamp(DEADBAND_TRUST * r, 0.0, DEADBAND_MAX)
-
-    def recent(self, direction):
-        """Breakaway on the current surface, from the last few starts; None
-        until two starts of either kind (one is a glitch candidate)."""
-        slow, fast = self._pick(direction, '_recent'), self._pick(direction, '_recent_ub')
-        if len(slow) + len(fast) < 2:
-            return None
-        estimate = statistics.median(slow) if slow else None
-        if fast:
-            estimate = min(fast) if estimate is None else min(estimate, min(fast))
-        return estimate
-
-    def lowest(self, direction):
-        """Lowest breakaway seen (samples read high: an upper bound)."""
-        vals = list(self._pick(direction, '').vals) + list(self._pick(direction, '_ub').vals)
-        return min(vals) if vals else None
-
-    NAMES = ('fwd', 'rev', 'fwd_ub', 'rev_ub', 'fwd_recent', 'rev_recent',
-             'fwd_recent_ub', 'rev_recent_ub')
-
-    def state(self):
-        return {k: list(getattr(self, k) if 'recent' in k else getattr(self, k).vals)
-                for k in self.NAMES}
-
-    def load(self, d):
-        if not isinstance(d, dict):
-            return False
-        ok = lambda v: isinstance(v, list) and all(finite(x) and 0.0 < x <= 1.0 for x in v)
-        if not (ok(d.get('fwd')) and ok(d.get('rev'))):
-            return False
-        for k in self.NAMES:          # the rest is optional (older files)
-            vals = d.get(k)
-            if not ok(vals):
-                continue
-            if 'recent' in k:
-                win = getattr(self, k)
-                win.clear()
-                win.extend(vals[-win.maxlen:])
-            else:
-                getattr(self, k).load(vals, 0.0, 1.0)
         return True

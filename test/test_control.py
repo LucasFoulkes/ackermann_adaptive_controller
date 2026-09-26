@@ -59,8 +59,8 @@ def test_sense_measures_noise_at_rest_and_restarts_if_moving():
 
 def test_starts_learn_the_breakaway_and_the_surface():
     core, plant, t = trained()
-    band = core.deadband.raw(1.0)
-    assert band is not None and 0.2 < band < 0.6          # true push threshold ~0.29
+    band = core._k[1.0] * core.ground(1.0)
+    assert 0.2 < band < 0.45                              # true push threshold ~0.29
     assert core.creep_speed() is not None and core.creep_speed() < 1.0
     assert core.launch_duration() is not None and core.launch_duration() < 3.0
     t, v, _ = trace(core, plant, (0.3, 0.0), 3.0, t)

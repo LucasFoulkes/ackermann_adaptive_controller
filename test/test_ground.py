@@ -19,7 +19,6 @@ def floor_then_grass():
     t = settle_sense(core, plant)
     for _ in range(3):
         t = stop_go(core, plant, t, (0.3, 0.5, -0.3, 0.4, -0.45, 0.35))
-    assert core.throttle.b[1.0] and core.throttle.b[-1.0]
     plant.kinetic, plant.static, plant.sway = 2.4, 3.0, 0.007   # speed noise ~0.1 m/s sd at 10 Hz
     return core, plant, t
 
@@ -87,7 +86,7 @@ def test_a_grass_profile_on_the_floor_lurches_once_not_every_leg():
     for _ in range(3):
         t = stop_go(core, plant, t, (0.3, 0.5, -0.3, 0.4, -0.45, 0.35))
     saved = core.state()
-    saved['throttle']['fwd']['theta'][0], saved['throttle']['rev']['theta'][0] = 0.40, 0.48
+    saved['ground'] = {'fwd': 0.40, 'rev': 0.48}
     core, plant = AdaptiveCore(Policy(launch_effort_limit=0.85)), RobotPlant()
     assert core.load_state(saved)
     t = settle_sense(core, plant)

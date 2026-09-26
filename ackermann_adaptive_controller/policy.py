@@ -29,12 +29,6 @@ class Policy:
     # The planner is quoted the learned radius times this; the band between
     # them is the follower's tracking slack and the launch steering wait.
     radius_push_margin: float = 1.2
-    # Speed loop around the learned hold wire, in wire per m/s (and per m).
-    # The car is nearly an integrator (friction, little drag) seen through
-    # ~0.6 s of odometry and motor lag: the loop stays slow, the hold curve
-    # does the work, and the integral acts well below the loop's crossover.
-    kp_v: float = 0.15
-    ki_v: float = 0.05
 
     @property
     def radius_floor(self):
@@ -88,62 +82,57 @@ DELAY_RECORD = 1500      # steering samples (~2.5 min of turning)
 DELAY_MIN_SAMPLES = 300
 DELAY_EVAL_EVERY = 100
 DELAY_CLEARLY = 0.15
-ACCEL_WINDOW = 0.7       # s: speed change across this vs the integral of the push...
-ACCEL_EDGE = 0.2         # ...each end's speed the mean over this much (one-step odometry
-                         # speeds are mostly noise at 15 Hz; a mean is displacement / time)
-ACCEL_STRIDE = 0.25      # s between windows
-ACCEL_RECORD = 600       # windows
-ACCEL_EVAL_EVERY = 20
-ACCEL_MIN_WINDOWS = 60   # before b is used...
-ACCEL_MIN_R2 = 0.3       # ...the windows must be explained this well...
-ACCEL_MAX_REL_SE = 0.1   # ...and b known to this fraction
 STOP_EVIDENCE = 5        # stops per kind and direction before their deceleration is known
 STOP_FROM = 0.15         # m/s: a cut below this is too slow to time
 STOP_MAX_TIME = 2.0      # s: a longer "stop" was not one (pushed, a hill)
 ODOM_LATENCY0 = 0.09     # s, odometry age (capture to control) before one is measured
-SIMC_TC = 1.5            # speed loop closed-loop time constant, in loop dead times (SIMC:
-                         # 1 is tight, larger is gentler); with b the loop gains follow from it
 
-# -- throttle: the hold curve ---------------------------------------------------
-# |wire| that holds a speed, per travel direction: w0 + w1*|v| + kg*climb.
-# Learned from windows with no net acceleration: the speed ends where it
-# started, so the mean wire over the window (shifted by the actuator lag)
-# held the mean speed -- an energy balance that holds even while the speed
-# wobbles, with no acceleration differenced.
-HOLD_WINDOW = 1.5        # s a window spans
-HOLD_STRIDE = 0.5        # s between accepted windows (they overlap otherwise)
-HOLD_DV = 0.05           # m/s: end speed within this of the start speed
-HOLD_SPREAD = 0.5        # speeds within this fraction of their mean (+ HOLD_DV)
-MIN_PUSH = 0.03          # wire must push the way the car moves all window long
-HOLD_W1_PRIOR = 0.10     # wire per m/s
-HOLD_KG_PRIOR = 2.2      # wire per unit sin(climb): G / (acceleration per wire)
-HOLD_P0 = (56.0, 25.0, 5625.0)    # prior variances / residual variance: w0 loose
-                                  # (sd 0.15), w1 tight (sd 0.1/(m/s)), kg loose
-HOLD_RESID_SD = 0.03     # wire, initial residual scale
-HOLD_OUTLIER_SIGMA = 4.0  # windows this far off the fit are not the car
-HOLD_GATE_AFTER = 10     # windows before the outlier gate applies
-HOLD_SETTLE_MIN = 20     # windows before a hold curve can settle...
-HOLD_CONFIDENT = 0.01    # ...and its hold wire at v_op known this well (wire)
-# The ground (w0, once b is known): a scalar Kalman estimate from short windows of rolling.
-GROUND_READ = 0.01       # wire: a window is as long as the odometry noise needs to read the ground this well...
-GROUND_WINDOW_MIN = 0.25  # ...within these (s)
-GROUND_WINDOW_MAX = 1.0
-GROUND_MODEL_SD = 0.02   # wire: what one reading misses by on unchanging ground (model, lag)
-GROUND_SURPRISE = 3.0    # a miss beyond this many expected sd is new ground: taken at once
-GROUND_DRIFT = 1.0e-5    # wire^2/s: how much the ground may wander unseen (0.025 sd a minute)
+# -- throttle ---------------------------------------------------------------------
+MIN_PUSH = 0.03          # |wire| under this does not push (coasting)
+HOLD_W1_PRIOR = 0.10     # wire per m/s of drag, before a profile says otherwise
+# -- the guess (once b is known): speed and ground, a Kalman filter on every odometry sample --
+# The throttle then acts on the speed predicted for when its command lands (a Smith predictor).
+B_MARGIN = 1.2           # b and the delay are rounded up: a predictor that overestimates them is
+LAG_MARGIN = 0.05        # cautious, one that underestimates them is not (s)
+SPEED_Q = 0.1 ** 2       # (m/s)^2 per s: speed change the model may miss, unexplained
+GROUND_Q = 2.5e-3        # wire^2/s: how fast the ground may drift, unexplained (big changes are surprises)
+GROUND_SURPRISE = 3.0    # GROUND_SURPRISE_N samples in a row missing the same way by more than this many sd...
+GROUND_SURPRISE_N = 3
+GROUND_SET_WINDOW = 0.4  # s: ...are new ground, set from this much pushed driving as a whole
+GROUND_SET_SD = 0.03     # wire: how sure that makes it (at least)
+GROUND_SET_MAX_SD = 0.06  # wire: a stretch that reads the ground worse than this does not set it
+GROUND_MIN = 0.08        # wire: the estimate stays within these (a saved profile too)
+GROUND_MAX = 0.9
+GUESS_GATE = 5.0         # a single reading missing by more than this many sd is a glitch until confirmed
+GUESS_MISS_RECORD = 45   # samples (~3 s) the readings' real noise is judged on from the guess's own misses
 GROUND_START_SD = 0.05   # wire: how unsure it is of the ground after a restart
 GROUND_TELL = 0.05       # wire: the log tells each move of w0 this big
-LAG_UNCERTAINTY = 0.05   # s: the throttle delay is known to a candidate step
-ROLL_OVER_BREAKAWAY = 0.7  # prior: rolling needs this fraction of the (derated) breakaway
+PRED_T = 0.3             # s: a predicted speed gap is closed in about this (about the loop delay)
+START_MARGIN = 0.08      # a start pushes this much over the believed breakaway...
+START_SEARCH = 0.4       # ...and if the car has not moved one delay later, raises it this fast (wire/s)
+START_APPROACH = 0.5     # s: unsure of the ground (after a restart), it reaches the believed breakaway over this
+START_SEARCH_MAX = 1.5   # a stuck start pushes at most this x the believed breakaway (which rises while stuck)
+K_PRIOR = 1.45           # breakaway / rolling wire before starts have measured it
+K_LEARN_SD = 0.06        # wire: the ground known this well before a start may teach k
+COAST0 = 1.0             # m/s^2: coasting deceleration before stops have measured it
+GUESS_LAG_RECORD = 450   # samples (~30 s of pushed rolling) the guess's delay is chosen on...
+GUESS_LAG_MIN = 150
+GUESS_LAG_EVERY = 30
+B_PRIOR = 12.0           # m/s^2 per wire before it is learned: high on purpose (a model that
+                         # thinks the car stronger than it is predicts too much and is gentle)
+B_STEPS = (0.5, 0.7, 0.85, 1.0, 1.18, 1.43, 2.0)   # candidates around the b in use, scored like the delays
+B_MIN, B_MAX = 1.0, 40.0
+GUESS_B_MIN = 90         # samples (~6 s of pushed rolling) before b may move a step (the record
+GUESS_B_EVERY = 15       # starts over after each), checked this often
+GROUND_PRIOR = 0.2       # wire: the ground before anything is known
+START_MOVE_MIN = 0.015   # m: moving the pushed way this far is a start (more where the odometry is noisy)
 
 # -- throttle: starts, reversals, safety -----------------------------------------
-LAUNCH_RAMP = 0.15       # wire per second while still not moving
 LAUNCH_CAP = 0.6         # start ceiling unless launch_effort_limit is set
 NEUTRAL_DWELL = 0.4      # s at zero before a new direction (ESCs arm reverse from neutral);
                          # when coasting to rest the wire is at zero from the cut, so it counts from there
 BRAKE_GAIN = 0.5         # wire per m/s while braking to a reversal (when coasting is not quicker: Stopping)
 BRAKE_MAX = 0.3
-IV_MAX = 0.3             # speed-loop integral authority (wire)
 STALL_CMD_FRAC = 0.15    # |cmd| above this x v_op means "motion wanted"
 STALL_TIME = 0.6         # s wanted-but-not-moving before "stalled" (reported)
 OVERSPEED_RATIO = 1.5    # measured speed over this x request (plus the margin)
@@ -185,9 +174,5 @@ LOCK_EVIDENCE = 12       # samples in a cell before its measurement replaces the
 RADIUS_FLOOR_RATIO = 0.3
 RADIUS_CEILING_RATIO = 10.0
 
-# -- throttle dead band (breakaway) ----------------------------------------------
-DEADBAND_EVIDENCE = 4    # starts per direction before trusted
-DEADBAND_TRUST = 0.7     # samples read high; apply this fraction
-DEADBAND_MAX = 0.5
-DEADBAND_SLOW_START = 0.8  # s: a faster start only bounds the band from above
-BREAKAWAY_RECORD = 8     # starts per kind the breakaway median looks back over
+# -- starts -----------------------------------------------------------------------
+START_EVIDENCE = 4       # starts before the lunge and launch time are published

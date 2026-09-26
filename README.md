@@ -62,14 +62,13 @@ controller's launch steering wait).
 
 ## What it learns
 
-Everything learned follows one rule, the way a driver learns a car: learn
-until the estimate is confident and its predictions hold up, then leave it
-alone and only check it; learn again when it keeps being wrong -- a run of
-misses, not one odd observation (`belief.py`: a CUSUM of squared normalized
-errors, `SURPRISE_*`). Each change is logged by the node ("hold curve
-(forward): settled ...", "... kept missing; learning again ...") and the
-state is on `/diagnostics` and in the profile, so a restart does not reopen
-what was settled.
+The steering learns the way a driver learns a car: until its estimates are
+confident and hold up, then it only checks them, and learns again when they
+keep being wrong -- a run of misses, not one odd observation (`belief.py`: a
+CUSUM of squared normalized errors, `SURPRISE_*`). The throttle drives on a
+running guess of the car, the way a driver predicts what the trigger will do
+and corrects on what they see. Each change is logged by the node and the
+state is on `/diagnostics` and in the profile.
 
 - Steering: curvature = a0[cell] * steer + a1 + a2 * steer * v^2, one gain per
   travel direction x steering side, by RLS on the steering command one
@@ -86,53 +85,34 @@ what was settled.
   undiminished. Each turn is held to its own cell's limit, so every cell gets
   driven to lock and measured; a cell the model over-promises saturates the
   steering, which is the measurement.
-- Throttle, per travel direction: the wire that holds a speed,
-  |wire| = w0 + w1 |v| + kg * climb, by RLS on windows with no net
-  acceleration (speed ends where it started, the wire pushing the way the car
-  moves throughout, shifted by the actuator lag): an energy balance, with no
-  acceleration differenced and no delay to identify. Priors come from that
-  direction's own breakaway. A PI loop (`kp_v`, `ki_v`) corrects around it.
-  A curve settles once it knows the hold wire at `v_op` to `HOLD_CONFIDENT`
-  (its confidence is saved); settled windows only check it. Once b is known the
-  steady-window fit stops (w1 and kg keep what it learned) and the
-  ground term w0 is the ground's, a scalar Kalman estimate: every short
-  stretch of rolling with the wire pushing (as long as the odometry noise
-  needs to read it to `GROUND_READ`: ~0.25 s on a floor, most of a second on
-  grass) says the wire that would have held its speed, wire - acceleration / b
-  - w1|v|. A reading within what the estimate expected moves it by little;
-  two in a row that miss the same way by more than `GROUND_SURPRISE` of what
-  it expected are new ground, taken at once (one odd reading -- a bump, an
-  odometry glitch -- is not), and the other travel direction moves by the
-  same factor. What the car expected to happen did not: adapt. Up on grass,
-  back down on the floor, a stop under push included. No hill term there: the
-  odometry's pitch drifted 15 deg on grass (the accelerometer said level), and
-  a hill is ground that takes more. The ground changing is logged ("ground
-  (forward): rolling takes 0.20 -> 0.39 wire").
-- Starts: the median wire that broke the car free from rest, per direction
-  (the last few starts follow the current surface). A start begins at
-  `DEADBAND_TRUST` of it, never under what the ground takes to keep rolling
-  (w0), and ramps until the car moves. Motion is the speed the odometry can
-  vouch for: the sample on a quiet floor; on grass, where the body rocks on
-  its tyres under throttle (+-0.1 m/s sample to sample, wheels still), the
-  mean over as long as the last second's noise needs (`MOTION_*`). A car at
-  rest pushed one way that seems to move the other is rocking: it brakes for
-  a wrong way only when the motion latch has it rolling that way. The lunge after
-  breakaway and the time to get moving are the surface capability published
-  on `~/capability`.
-- Grade: the climb term uses the gravity-leveled odometry pitch, so a hill is
-  carried by kg and never learned as the floor.
-
-- Response (`dynamics.py`): how late the steering and the throttle act, and
-  the acceleration per wire b (per travel direction). Every candidate delay
-  (0-0.8 s) is scored on a rolling record of driving -- steering: one line
-  per cell from the command that long ago to the curvature; throttle: over
-  short windows, dv = b * integral(wire) - b*w0 * T - b*w1 * integral(|v|)
-  - gravity, so b does not lean on the hold curve being learned already.
-  The delay in use changes only when another explains the record
-  `DELAY_CLEARLY` better; b is taken once the record is sure of it, then
-  settled like the rest (a run of misses restarts its record). A new
-  steering delay re-opens the steering fit (its samples were aligned to the
-  old one).
+- Throttle: the guess. Per travel direction, while rolling under a push,
+  dv/dt = b * (u(t - delay) - g - w1*|v|); coasting and braking decelerate as
+  Stopping measured; from rest the car stays put until the push reaches
+  k * g. A Kalman filter keeps the speed and the ground g from every odometry
+  sample (the readings' real noise judged from the filter's own misses);
+  `GROUND_SURPRISE_N` misses in a row the same way beyond `GROUND_SURPRISE`
+  sd are new ground, set from the last `GROUND_SET_WINDOW` of pushed driving
+  as a whole, whichever way. g stays within `GROUND_MIN`..`GROUND_MAX`. No
+  hill term: the odometry's pitch drifted 15 deg on grass, and a hill is
+  ground that takes more.
+- Delay and acceleration per wire b: every candidate delay (0-0.8 s), and b
+  times each of `B_STEPS`, predict every sample too; the one in use changes
+  when another predicts the speed `DELAY_CLEARLY` better on a rolling record.
+  b starts at `B_PRIOR`, high on purpose.
+- Control: throttle = g + w1*|v_ref| + (v_ref - predicted speed) /
+  (`B_MARGIN` * b * `PRED_T`), the predicted speed being the guess run
+  forward over the wire already sent to when this command lands (a Smith
+  predictor). A start pushes (1 + `START_MARGIN`) * k * g at once -- while
+  unsure of the ground (after a restart) from lower, reaching it over
+  `START_APPROACH` -- and searches upward (`START_SEARCH`, at most
+  `START_SEARCH_MAX` x that) only if the car has not moved; still stuck
+  under a push raises g to push / k, both ways. Motion is the distance moved
+  the pushed way since the push came on (`START_MOVE_MIN` or more where the
+  odometry is noisy), steadier than a differenced speed on grass. The push at
+  which it moved teaches k (one start moves it 10% at most); a start that
+  moved at once lowers it a little.
+- Surface capability: the lunge after breakaway and the time to get moving
+  are published on `~/capability`.
 - Stopping (`dynamics.py`), per direction: the deceleration from the wire
   being cut (coasting) or turned against the motion (braking) to rest,
   the median of recent stops, settled like the rest. A reversal coasts when
@@ -140,13 +120,7 @@ what was settled.
   while it coasts, so the neutral pause runs meanwhile; after braking it only
   starts at rest -- and brakes otherwise (downhill, slippery). It brakes
   until both are known.
-- Speed loop gains: from b and the loop's dead time (throttle lag, measured
-  odometry age, the feedback filter), SIMC for an integrating plant with a
-  closed-loop time `SIMC_TC` dead times; the policy's `kp_v`/`ki_v` until b
-  is known.
-
-The actuator time constants (`tau_s`, `tau_d`) and the start timings are
-fixed (profile or parameters).
+The actuator time constants (`tau_s`, `tau_d`) are fixed (profile or parameters).
 
 ## Safety behaviour
 
@@ -164,11 +138,12 @@ trips are counted in `/diagnostics` (`overspeed_trips`) and flagged in
 
 `state_file` (`~/.ros/ackermann_adaptive_controller.yaml`) is written atomically
 every `save_period` s and at shutdown, never while the steering model is
-implausible (a dead servo must not become permanent). Version 5: the steering
-model and its trims, the full-lock samples per cell (`turning`), the hold
-curve per direction (`throttle`), breakaways (`deadband`), lunges, launch
-times and `v_op`. Versions 1-4 load their measured parts; a version-5 file
-without `turning` has none measured yet.
+implausible (a dead servo must not become permanent). Version 6: the steering
+model and its trims, the full-lock samples per cell (`turning`), per
+direction the `ground`, `drag`, `accel_per_wire` and `breakaway_ratio`, the
+`throttle_delay`, lunges, launch times and `v_op`. Version 5 (hold curves and
+an acceleration fit) loads as ground, drag and b; versions 1-4 load their
+measured parts; a file without `turning` has none measured yet.
 
 ## Code
 
@@ -178,8 +153,8 @@ without `turning` has none measured yet.
 - `policy.py`: ROS-exposed `Policy` (priors, delays, actuator constants, slew,
   launch limits, radius margin) and the module constants.
 - `identification.py` (RLS), `belief.py` (learn, settle, learn again),
-  `dynamics.py` (response delays, acceleration per wire), `response.py`
-  (model snapshot, full-lock limits, dead band), `nav2_lattice.py` (State Lattice primitives with a left
+  `dynamics.py` (steering delay, stopping), `response.py`
+  (model snapshot, full-lock limits), `nav2_lattice.py` (State Lattice primitives with a left
   and a right radius), `motion.py` (3D pose -> speed, yaw rate), `input_health.py`,
   `delivery.py`, `capability_bootstrap.py`, `math_utils.py`.
 

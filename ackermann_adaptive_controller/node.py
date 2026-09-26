@@ -232,14 +232,15 @@ class AckermannAdaptiveController(Node):
 
     def _publish_debug(self, t, cmd_v, cmd_w, out):
         c = self.core
-        fw0, fw1, fkg = c.hold[1.0].params(c.w0_prior(1.0))
-        rw0, rw1, rkg = c.hold[-1.0].params(c.w0_prior(-1.0))
         row = dict(t=t, cmd_v=cmd_v, cmd_w=cmd_w, v=out.v, psidot=out.psidot, grade=c.grade,
-                   steer=out.steer, drive=out.drive, qs=c.qs, hold=c._hold_wire, iv=c.iv, iw=c.iw,
+                   steer=out.steer, drive=out.drive, qs=c.qs, hold=c._hold_wire, iw=c.iw,
                    mode=float(MODES.index(c.mode)), rolling=float(c.rolling),
                    stalled=float(out.stalled), learning=float(out.learning),
                    overspeed=float(bool(c._overspeed_dir)),
-                   fwd_w0=fw0, fwd_w1=fw1, fwd_kg=fkg, rev_w0=rw0, rev_w1=rw1, rev_kg=rkg)
+                   v_pred=c._v_pred, v_guess=c._gv,
+                   g_sd=math.sqrt(c._ground_P[c._roll_dir or 1.0]),
+                   fwd_w0=c.ground(1.0), fwd_w1=c.drag[1.0], rev_w0=c.ground(-1.0), rev_w1=c.drag[-1.0],
+                   b_fwd=c.b[1.0], b_rev=c.b[-1.0], lag=c._glag)
         msg = Float64MultiArray(data=[float(v) for v in row.values()])
         msg.layout.dim = [MultiArrayDimension(label=','.join(row), size=len(row),
                                               stride=len(row))]
@@ -387,10 +388,9 @@ class AckermannAdaptiveController(Node):
         c = self.core
         creep, launch = c.creep_speed(), c.launch_duration()
 
-        def curve(d):
-            w0, w1, kg = c.hold[d].params(c.w0_prior(d))
-            return (f'{w0:.3f}+{w1:.3f}|v|+{kg:.2f}climb n={c.hold[d].count} '
-                    f'@v_op={c.hold_wire(d, c.v_op):.3f} {c.hold[d].belief.describe()}')
+        def throttle(d):
+            return (f'ground {c.ground(d):.3f} (sd {math.sqrt(c._ground_P[d]):.3f}) drag {c.drag[d]:.3f}/(m/s) '
+                    f'b {c.b[d]:.1f} m/s^2 per wire, breakaway {c._k[d]:.2f} x ground')
         pairs = {
             'active': str(self.active),
             'phase': c.phase,
@@ -399,26 +399,20 @@ class AckermannAdaptiveController(Node):
             'steering_model': (f'fwd L{m.a0l:.2f} R{m.a0r:.2f} rev L{m.a0l_rev:.2f} '
                                f'R{m.a0r_rev:.2f} a1={m.a1:+.3f} a2={m.a2:+.2f} n={m.n_lat}'),
             'mode': c.mode,
-            'response': (f'steering delay {c.lat_delay:.2f} s, throttle lag {c.throttle.lag:.2f} s, '
-                         f'odometry age {c.odom_latency:.3f} s; acceleration per wire '
-                         + ' '.join(f"{name} {c.throttle.b[d]:.2f}{'' if c.throttle.beliefs[d].settled else '(new)'}"
-                                    if c.throttle.b[d] else f'{name} unknown'
-                                    for name, d in (('fwd', 1.0), ('rev', -1.0)))
-                         + ' ; speed loop kp %.3f ki %.3f' % c.speed_gains(1.0)),
+            'response': (f'steering delay {c.lat_delay:.2f} s, throttle delay {c._glag:.2f} s, '
+                         f'odometry age {c.odom_latency:.3f} s'),
             'stopping': ' '.join(
                 f"{kind} {name} {v:.2f}" if (v := c.stopping.decel(kind, d)) else f'{kind} {name} -'
                 for kind in ('coast', 'brake') for name, d in (('fwd', 1.0), ('rev', -1.0)))
                 + f" m/s^2; reversals {'coast' if c.stopping.coast_is_quicker(1.0, c.v_op or 0.3) else 'brake'}",
-            'hold_fwd': curve(1.0),
-            'hold_rev': curve(-1.0),
+            'throttle_fwd': throttle(1.0),
+            'throttle_rev': throttle(-1.0),
             'overspeed_trips': str(c.n_overspeed),
             'steering_ready': str(c.ready_lat),
             'min_turning_radius': f'{c.turning.min_turning_radius(m):.3f}',
             'lock_radii': ' '.join(f"{k}={r:.2f}{'' if seen else '(model)'}"
                                    f"{'(settled)' if c.turning.beliefs[k].settled else ''}"
                                    for k, (r, seen) in c.turning.radii(m).items()),
-            'breakaway': (f"fwd={c.deadband.raw(1.0) or 0.0:.3f} "
-                          f"rev={c.deadband.raw(-1.0) or 0.0:.3f}"),
             'surface': (f"creep={'%.3f' % creep if creep else '-'} "
                         f"launch={'%.2f' % launch if launch else '-'}"),
             'trim': ' '.join(f'{k}={v:+.3f}' for k, v in sorted(c.trim_cells().items())) or 'none',

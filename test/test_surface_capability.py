@@ -1,33 +1,15 @@
-"""Surface-following launch floor, and what navigation learns from it."""
+"""What navigation learns from the starts: creep speed and launch time."""
 from types import SimpleNamespace as NS
 import pytest
 from ackermann_adaptive_controller.core import AdaptiveCore
-from ackermann_adaptive_controller.response import DeadBand
 from ackermann_adaptive_controller.nav2_capability import SurfaceCapability
-from ackermann_adaptive_controller.policy import DEADBAND_EVIDENCE, DEADBAND_TRUST
 
 
-def test_a_slow_start_above_an_old_bound_means_the_surface_got_harder():
-    band = DeadBand()
-    band.observe_upper(1.0, 0.30)
-    band.observe_upper(1.0, 0.28)
-    assert band.recent(1.0) == pytest.approx(0.28)
-    band.observe(1.0, 0.65)
-    band.observe(1.0, 0.70)
-    assert band.recent(1.0) == pytest.approx(0.675)
-    assert band.recent(-1.0) is None                       # per direction
-
-
-def test_recent_windows_and_surface_measurements_survive_a_restart():
+def test_surface_measurements_survive_a_restart():
     core = AdaptiveCore()
-    for wire in (0.3, 0.3, 0.3, 0.3, 0.7):
-        core.deadband.observe(1.0, wire)
-    core.deadband.observe_upper(-1.0, 0.4)
     core.lunge.add(0.45); core.launch_time.add(3.2)
     fresh = AdaptiveCore()
     assert fresh.load_state(core.state())
-    assert list(fresh.deadband.fwd_recent) == list(core.deadband.fwd_recent)
-    assert list(fresh.deadband.rev_recent_ub) == [0.4]
     assert list(fresh.lunge.vals) == [0.45] and list(fresh.launch_time.vals) == [3.2]
 
 

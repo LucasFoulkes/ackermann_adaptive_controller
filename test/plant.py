@@ -129,11 +129,14 @@ class Plant:
 class RobotPlant(Plant):
     """This robot's throttle (full-wire gain 4.5 m/s^2, Coulomb 0.9 m/s^2,
     so ~0.2 wire cruises) with static friction: at rest it stays put until
-    the push (throttle plus gravity) beats ``static``."""
+    the push (throttle plus gravity) beats ``static``. Its motor answers
+    within ~0.05 s: the indoor drive of 2026-09-24 fitted no smoothing best,
+    0.3 s clearly worse."""
     static = 1.3
 
     def __init__(self, **kw):
         kw.setdefault('b', (4.5, 0.0, -0.35))
+        kw.setdefault('tau_d', 0.05)
         super().__init__(**kw)
         self.kinetic = 0.9
 
@@ -188,7 +191,8 @@ def drive(core, plant, cmd, seconds, t0=0.0, dt=0.1, substeps=5):
         x, y, z, psi, fwd = plant.observe3()
         if plant.stamped:
             core.external_history = True
-            out = core.step(t - plant.odom_latency, x, y, psi, cv, cw, z=z, fwd=fwd)
+            out = core.step(t - plant.odom_latency, x, y, psi, cv, cw, z=z, fwd=fwd,
+                            latency=plant.odom_latency)     # as the node measures it
             core.record_command(t, out.steer, out.drive)
         else:
             out = core.step(t, x, y, psi, cv, cw, z=z, fwd=fwd)
