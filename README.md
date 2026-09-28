@@ -2,8 +2,9 @@
 
 Turns `/cmd_vel` (forward speed, yaw rate) into normalized steering and throttle
 commands for the Pico, and learns the vehicle while it drives. There is no
-calibration routine: a fresh car drives on two priors (`prior_a0`, `prior_b0`)
-and the model takes over as ordinary driving provides evidence.
+calibration routine: a fresh car drives on priors (`prior_a0` for steering;
+`GROUND_PRIOR`, `B_PRIOR`, `K_PRIOR` for the throttle) and the model takes over
+as ordinary driving provides evidence.
 
 ## Nodes
 
@@ -12,7 +13,7 @@ and the model takes over as ordinary driving provides evidence.
 
 ### ackermann_adaptive_controller
 
-- `odom_topic` (`nav_msgs/Odometry`, `/odom` on the robot): 3D pose in `odom`,
+- `odom_topic` (`nav_msgs/Odometry`, default `/odom`): 3D pose in `odom`,
   child `base_link`. Age, frames, orientation and stamp progression are checked.
   Control runs on each sample. The `odom` frame is gravity-aligned (REP-105),
   so the orientation also gives the road grade: gravity's acceleration along
@@ -28,12 +29,13 @@ and the model takes over as ordinary driving provides evidence.
   `~/capability` (`ackermann_interfaces/VehicleCapability`, latched, 1 Hz and
   on change: `min_turning_radius` per travel direction and side and the
   worst of them, `turning_confirmed`,
-  `creep_speed` capped at the operating speed, `launch_time` = learned launch
-  plus half the response delay; 0 = unknown); `~/debug`
+  `creep_speed` capped at the operating speed, `launch_time` = the median
+  time from a request at rest to the wheels turning plus half of
+  `lon_delay` + `tau_d`; 0 = unknown); `~/debug`
   (`Float64MultiArray`, one row per odometry tick, field names in
   `layout.dim[0].label`); `/diagnostics`.
 - Services: `~/set_active` (`SetBool`), `~/reset` (`Trigger`: forget the model,
-  clear faults, go passive). The standalone node starts passive; the robot
+  clear faults, go passive; the profile is moved aside first). The standalone node starts passive; the robot
   launch sets `start_active: true` (nothing moves without a motion request).
 
 ### nav2_capability_bridge
@@ -106,7 +108,8 @@ state is on `/diagnostics` and in the profile.
   unsure of the ground (after a restart) from lower, reaching it over
   `START_APPROACH` -- and searches upward (`START_SEARCH`, at most
   `START_SEARCH_MAX` x that) only if the car has not moved; still stuck
-  under a push raises g to push / k, both ways. Motion is the distance moved
+  under a push raises that start's target past it, never g (the ground is
+  learned while rolling). Motion is the distance moved
   the pushed way since the push came on (`START_MOVE_MIN` or more where the
   odometry is noisy), steadier than a differenced speed on grass. The push at
   which it moved teaches k (one start moves it 10% at most); a start that
@@ -137,8 +140,13 @@ trips are counted in `/diagnostics` (`overspeed_trips`) and flagged in
 ## Profile
 
 `state_file` (`~/.ros/ackermann_adaptive_controller.yaml`) is written atomically
-every `save_period` s and at shutdown, never while the steering model is
-implausible (a dead servo must not become permanent). Version 6: the steering
+(synced) every `save_period` s and at shutdown, after the stop. Only what the
+next start would load is saved: the save check is the load (`load_state`) --
+steering model alive and sign-consistent (a dead servo must not become
+permanent), ground, drag, b and breakaway ratio within their bounds. A profile
+that does not load is moved to `<state_file>.rejected-<UTC time>`, and at
+`~/reset` to `<state_file>.reset-<UTC time>`, before anything is saved over
+it. Version 6: the steering
 model and its trims, the full-lock samples per cell (`turning`), per
 direction the `ground`, `drag`, `accel_per_wire` and `breakaway_ratio`, the
 `throttle_delay`, lunges, launch times and `v_op`. Version 5 (hold curves and

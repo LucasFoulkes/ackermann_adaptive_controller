@@ -11,10 +11,11 @@ from plant import RobotPlant, settle_sense
 from test_throttle import stop_go
 
 ROBOT = Path(__file__).parent / 'fixtures' / 'robot_profile_2026-09-22.yaml'
+LIVE = Path(__file__).parent / 'fixtures' / 'robot_profile_2026-09-26.yaml'   # version 6, as driven
 
 
-def robot_profile():
-    return yaml.safe_load(ROBOT.read_text())
+def robot_profile(path=ROBOT):
+    return yaml.safe_load(path.read_text())
 
 
 def trained():
@@ -82,6 +83,10 @@ def damaged_v5(**throttle):
     lambda: {**trained().state(), 'turning': {'left': [-1.0]}},
     lambda: {**trained().state(), 'ground': {'fwd': float('nan'), 'rev': 0.2}},
     lambda: {**trained().state(), 'accel_per_wire': 'x'},
+    lambda: {**trained().state(), 'ground': {'fwd': 0.2, 'rev': 0.95}},
+    lambda: {**trained().state(), 'breakaway_ratio': {'fwd': 0.5, 'rev': 1.4}},
+    lambda: {**trained().state(), 'lateral': [1.3, 1.3, 1.3, 1.3, 0.7, 0.0]},   # trim over half the span
+    lambda: {**robot_profile(), 'lateral': [1.7, 0.2, 1.6, 1.6, 0.0, 0.0]},     # one collapsed cell
     lambda: {**robot_profile(), 'n_lat': 'many'},
     lambda: damaged_v5(fwd={'theta': [0.2, float('nan'), 2.0], 'count': 3}),
     lambda: damaged_v5(rev={'theta': [-0.2, 0.1, 2.0], 'count': 3}),
@@ -120,6 +125,47 @@ def test_a_dead_steering_model_is_never_saved():
     core = AdaptiveCore()
     core.lat_pub = [1.2, 0.01, 1.1, 1.1, 0.0, 0.0]           # one collapsed cell
     assert not core.plausible()                             # the node refuses to save it
+
+
+@pytest.mark.parametrize('damage', [
+    lambda c: c.lat_pub.__setitem__(4, 0.7),                 # trim over half the span: saved once, then
+                                                             # every load reset the steering to the prior
+    lambda c: c._g.__setitem__(-1.0, float('nan')),
+    lambda c: c._k.__setitem__(1.0, 3.5),
+])
+def test_only_what_loads_again_is_saved(damage):
+    core = trained()
+    assert core.plausible()
+    damage(core)
+    assert not core.plausible()
+    assert not AdaptiveCore().load_state(core.state())
+
+
+def test_the_live_profile_loads_as_saved():
+    """What the robot drove on 2026-09-26: every learned number comes back
+    as it was, and it passes the save check it was written under."""
+    d = robot_profile(LIVE)
+    core = AdaptiveCore(Policy(launch_effort_limit=0.85))
+    assert core.load_state(d)
+    assert core.lat_pub == d['lateral'] and core.lat_pub_n == d['n_lat'] and core.steer_sign == 1.0
+    assert core.state()['ground'] == d['ground'] and core.state()['breakaway_ratio'] == d['breakaway_ratio']
+    assert core.plausible() and core.state() == d
+
+
+def test_a_learned_gain_near_the_prior_survives_a_restart():
+    """A cell learned at 1.18 next to the 1.25 prior is a measurement: with
+    the servo sign as declared, nothing moves. Only when the servo steers the
+    other way do cells still at the declared seed move to the signed prior."""
+    d = trained().state()
+    d['steer_sign'] = 1.0
+    d['lateral'] = [1.6, 1.18, 1.25, 1.37, 0.0, -0.1]
+    core = AdaptiveCore()
+    assert core.load_state(d)
+    assert core.lat_pub == d['lateral'] and core.lat.theta == d['lateral']
+    d['steer_sign'] = -1.0
+    d['lateral'] = [-1.6, 1.25, -1.4, -1.37, 0.0, -0.1]
+    assert core.load_state(d)
+    assert core.lat_pub == [-1.6, -1.25, -1.4, -1.37, 0.0, -0.1]
 
 
 def test_a_version_5_profile_keeps_its_ground_drag_and_acceleration():

@@ -97,6 +97,33 @@ def test_capability_is_published_latched_and_on_change(node):
     assert len(got) == 2 and got[-1].creep_speed > 0.0
 
 
+def test_a_profile_is_never_overwritten_unread(tmp_path, monkeypatch):
+    """One that does not load is moved aside before the first save; at a
+    reset (also the way out of a clock fault) the learned one is too."""
+    monkeypatch.setenv('ROS_DOMAIN_ID', '175')
+    monkeypatch.setenv('ROS_AUTOMATIC_DISCOVERY_RANGE', 'LOCALHOST')
+    from std_srvs.srv import Trigger
+    from ackermann_adaptive_controller.core import RUN
+    from ackermann_adaptive_controller.node import AckermannAdaptiveController
+    profile = tmp_path / 'state.yaml'
+    profile.write_text('version: 6\nlateral: [1.2, oops]\n')
+    rclpy.init(args=['--ros-args', '-p', 'state_file:=' + str(profile)])
+    try:
+        n = AckermannAdaptiveController()
+        rejected = list(tmp_path.glob('state.yaml.rejected-*'))
+        assert len(rejected) == 1 and not profile.exists()
+        assert rejected[0].read_text() == 'version: 6\nlateral: [1.2, oops]\n'
+        n.core.phase = RUN
+        n.save_state()                                         # the priors, in a new file
+        saved = profile.read_text()
+        n.srv_reset(None, Trigger.Response())
+        reset = list(tmp_path.glob('state.yaml.reset-*'))
+        assert len(reset) == 1 and reset[0].read_text() == saved and not profile.exists()
+        n.destroy_node()
+    finally:
+        rclpy.shutdown()
+
+
 def test_the_bridge_starts_with_the_nav2_parameters(monkeypatch):
     monkeypatch.setenv('ROS_DOMAIN_ID', '175')
     monkeypatch.setenv('ROS_AUTOMATIC_DISCOVERY_RANGE', 'LOCALHOST')

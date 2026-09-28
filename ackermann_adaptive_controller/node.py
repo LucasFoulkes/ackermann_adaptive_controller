@@ -12,6 +12,7 @@ watchdog never expires mid-drive.
 import math
 import os
 from dataclasses import fields
+import signal
 import tempfile
 import time
 from .input_health import OdomHealth
@@ -24,6 +25,7 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
                        ReliabilityPolicy)
+from rclpy.signals import SignalHandlerOptions
 
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from geometry_msgs.msg import Twist, TwistStamped
@@ -57,7 +59,7 @@ class AckermannAdaptiveController(Node):
         super().__init__('ackermann_adaptive_controller')
 
         p = self.declare_parameters('', [
-            ('odom_topic', '/lidar_odometry/pose'),
+            ('odom_topic', '/odom'),
             ('use_odom_twist', False),
             ('odom_frame', 'odom'),
             ('base_frame', 'base_link'),
@@ -94,6 +96,7 @@ class AckermannAdaptiveController(Node):
             raise ValueError('motion limits must be positive and finite')
         self._warned_implausible = False
         self._warned_fault = False
+        self._save_blocked = False
         self.delivery = Delivery()
         self.base_frame = str(g['base_frame'])
         self._load_state()
@@ -305,6 +308,9 @@ class AckermannAdaptiveController(Node):
         return resp
 
     def srv_reset(self, _req, resp):
+        # Forgetting the model must not destroy what was learned: the next
+        # save would write the fresh one over the profile.
+        self._set_aside('reset', 'is kept: the model was reset')
         self.core.reset()
         self.health = OdomHealth(self.health.max_age, self.health.odom_frame, self.health.base_frame)
         self.delivery = Delivery()
@@ -320,38 +326,51 @@ class AckermannAdaptiveController(Node):
     # -- persistence -------------------------------------------------------
 
     def _load_state(self):
-        """Warm start, so the radius is not relearned from scratch each boot.
-        Returns True if a model was restored (a fresh vehicle otherwise)."""
+        """Warm start, so the car is not relearned from scratch each boot. A
+        profile that cannot be read or does not load is moved aside, never
+        left for the next save to overwrite: it may hold hours of learning."""
         try:
             with open(self.state_file) as fh:
                 data = yaml.safe_load(fh)
         except FileNotFoundError:
-            return False
+            return
         except Exception as exc:
-            self.get_logger().warn(f'ignoring unreadable state file: {exc}')
-            return False
+            self._set_aside('rejected', f'is unreadable ({exc})')
+            return
         if self.core.load_state(data):
             r = self.core.turning.min_turning_radius(self.core.model)
             self.get_logger().info(
                 f'restored model from {self.state_file} '
                 f'(turning radius {r:.3f} m, '
                 f'full lock {"measured" if self.core.turning.confirmed else "from the steering model"})')
-            return True
-        self.get_logger().warn(
-            f'state file {self.state_file} failed validation; ignoring')
-        return False
+        else:
+            self._set_aside('rejected', 'failed validation; starting from the priors')
+
+    def _set_aside(self, tag, why):
+        """Move the profile to <state_file>.<tag>-<UTC time>. If it cannot be
+        moved, nothing is saved from now on rather than overwrite it."""
+        aside = f"{self.state_file}.{tag}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+        try:
+            os.replace(self.state_file, aside)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            self._save_blocked = True
+            self.get_logger().error(f'profile {self.state_file} {why}, but could not be moved '
+                                    f'aside ({exc}): not saving over it')
+            return
+        self.get_logger().warn(f'profile {self.state_file} {why}: moved to {aside}')
 
     def save_state(self):
         """Atomic write: a half-written state file must never load."""
-        if self.core.phase != RUN:
+        if self.core.phase != RUN or self._save_blocked:
             return
         if not self.core.plausible():
-            # Refuse to persist a model learned while an actuator was dead.
-            # Otherwise a wiring fault becomes permanent: the saved model says
-            # the vehicle cannot steer, and every future boot starts there.
+            # Only what the next start will load: a model learned while an
+            # actuator was dead would make a wiring fault permanent.
             if not self._warned_implausible:
                 self.get_logger().warn(
-                    'steering model is not physically plausible '
+                    'learned state would not load again '
                     f'(steering_fault={self.core.steering_fault}); '
                     'refusing to save it')
                 self._warned_implausible = True
@@ -431,32 +450,50 @@ def _stamp(msg):
 
 
 def write_atomic(path, state):
-    """Write YAML so that a crash never leaves a half-written file."""
+    """Write YAML so that a crash or power cut never leaves a half-written
+    file: the data is on disk before the rename, the rename before return."""
     directory = os.path.dirname(path) or '.'
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=directory)
     try:
         with os.fdopen(fd, 'w') as fh:
             yaml.safe_dump(state, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, path)
+        dfd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
 
 
 def main(args=None):
-    rclpy.init(args=args)
+    # rclpy's own SIGINT/SIGTERM handlers shut the context down before the
+    # code below runs, and a publisher of a shut-down context cannot send the
+    # stop. Here both signals end the spin with the context still alive.
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     node = AckermannAdaptiveController()
     try:
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        # Stop the car first (passive: someone else drives), then keep what
+        # was learned.
+        try:
+            if node.active:
+                node._zero_burst()
+        except Exception as exc:
+            node.get_logger().error(f'at shutdown, could not send the stop: {exc}')
         try:
             node.save_state()
-            node._zero_burst()
-        except Exception:
-            pass
+        except Exception as exc:
+            node.get_logger().error(f'at shutdown, could not save the model: {exc}')
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

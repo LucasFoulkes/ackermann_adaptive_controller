@@ -94,6 +94,17 @@ def test_steering_is_learned_per_cell_and_steers_the_right_way():
         _, t = drive(core, plant, lambda s: (0.0, 0.0), 3.0, t0=t)
 
 
+def test_a_standing_start_steers_for_the_way_it_is_asked_to_go():
+    """At rest the measured speed is odometry noise of either sign; a slow
+    request (under the conversion floor) says which way the car will travel,
+    and so which way the wheels turn for the same yaw rate."""
+    core = AdaptiveCore()
+    core.v_op = 0.4                                       # floor 0.14 m/s
+    for noise in (0.01, -0.01):
+        assert core._steer(noise, -0.05, 0.1, 0.1) < 0.0   # backing up turning left: wheels right
+        assert core._steer(noise, 0.05, 0.1, 0.1) > 0.0
+
+
 def test_an_inverted_servo_is_learned_from_driving():
     core, plant = AdaptiveCore(), Plant(a=(-1.3, 0.04, -0.30), seed=2)
     t = settle_sense(core, plant)

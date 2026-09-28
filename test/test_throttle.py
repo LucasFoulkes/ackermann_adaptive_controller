@@ -7,7 +7,7 @@ import math
 import pytest
 
 from ackermann_adaptive_controller.core import AdaptiveCore
-from ackermann_adaptive_controller.policy import NEUTRAL_DWELL
+from ackermann_adaptive_controller.policy import NEUTRAL_DWELL, Policy
 from plant import RobotPlant, drive, ramp, settle_sense
 
 
@@ -73,12 +73,7 @@ def test_the_ground_is_learned_both_ways_and_it_tracks():
         t, _, _ = trace(core, plant, (0.0, 0.0), 3.0, t)
 
 
-@pytest.mark.parametrize('scale', [
-    pytest.param(2.0, marks=pytest.mark.xfail(strict=True, reason=(
-        'known limit: a reverse 2x as strong as its prior, seen through 0.3 s of odometry '
-        'latency, limit-cycles too widely within 5 s backups for a no-net-acceleration '
-        'window to form, so it is not learned there (0.6x and 1.5x are)'))),
-    0.6])
+@pytest.mark.parametrize('scale', [2.0, 0.6])
 def test_reverse_is_learned_from_reverse_driving_whatever_its_strength(scale):
     """Reverse twice (or 0.6x) as strong as forward, odometry 0.3 s late,
     trained forward only: backups neither lunge nor stall, and reverse
@@ -169,6 +164,21 @@ def test_the_overspeed_net_takes_propulsion_off():
     t, v, outs = trace(core, plant, (0.3, 0.0), 8.0, t)
     assert core.n_overspeed >= 1
     assert max(v) < 1.3
+
+
+def test_a_start_that_never_moves_teaches_no_ground():
+    """Stuck (a wall, a wheel in a hole): the start searches up to its
+    ceiling, but only for itself. Nothing rolled, so neither direction's
+    ground moves and nothing of the search is saved -- saved, it made the
+    next session's starts push that hard at once (2026-09-26)."""
+    core, plant = AdaptiveCore(Policy(launch_effort_limit=0.85)), RobotPlant()
+    plant.static = 100.0
+    t = settle_sense(core, plant)
+    before = core.state()['ground']
+    t, v, outs = trace(core, plant, (0.4, 0.0), 6.0, t)
+    assert max(abs(x) for x in v) < 0.01
+    assert max(o.drive for o in outs) == pytest.approx(0.85)    # it searched to the ceiling
+    assert core.state()['ground'] == before
 
 
 @pytest.mark.parametrize('static', [1.3, 2.0])

@@ -45,6 +45,16 @@ STATE_VERSION = 6
 MODES = ('stop', 'start', 'drive', 'brake', 'neutral', 'steer_wait', 'coast')
 
 
+def _unseeded(cells, seed, prior):
+    """Steering cells still at the declared seed carry no evidence: once the
+    servo turned out to steer the other way (prior != seed), they move to the
+    signed prior so they cannot outvote it. With the sign as declared nothing
+    moves -- a learned 1.18 next to a 1.25 seed is a measurement."""
+    if prior == seed:
+        return list(cells)
+    return [prior if abs(c - seed) <= 0.1 * abs(seed) else c for c in cells]
+
+
 @dataclass
 class Output:
     """One control step's result."""
@@ -115,6 +125,7 @@ class AdaptiveCore:
         self._pose = self._rest_pose = None       # (x, y, psi) now; where the car stood before the push
         self._disp = deque(maxlen=64)             # (t, distance moved the pushed way) during a start
         self._start_begin = None                  # the push the current start began at
+        self._stuck_push = 0.0                    # the most it has pushed without moving
         self.lunge = _Window(START_EVIDENCE)             # peak speed after breakaway
         self.launch_time = _Window(START_EVIDENCE)       # request at rest -> wheels turning
         self._lunge_until, self._lunge_peak = None, 0.0
@@ -496,6 +507,13 @@ class AdaptiveCore:
         self._roll_since = self._dir_since = now
         self._roll_dir = d = direction or sgn(self.v_seen) or 1.0
         self._still_since = None
+        # It moved the pushed way only past what it pushed without moving:
+        # this ground takes at least that push / k to roll (new ground,
+        # grass), or it stalls again at once. Taken now that it moved, and
+        # this direction only (the stuck search itself teaches nothing).
+        if d == self._wire_sign and self._stuck_push > self._k[d] * self._g[d]:
+            self._set_ground(d, self._stuck_push / self._k[d])
+        self._stuck_push = 0.0
         from_rest = any(abs(h[1]) < self.still for h in self._hist if h[0] >= now - 1.5)
         if from_rest:
             self._learn_k(d, now)
@@ -736,9 +754,9 @@ class AdaptiveCore:
         target = (1.0 + START_MARGIN) * k * g
         if d * u[1] > 1.02 * max(target, begin):   # it had to search; a late-seen start reads high,
                                                     # so one start moves k 10% at most
-            self._k[d] = clamp(d * u[1] / g, max(1.0, 0.9 * k), min(3.0, 1.1 * k))
+            self._k[d] = clamp(d * u[1] / g, max(K_MIN, 0.9 * k), min(K_MAX, 1.1 * k))
         else:
-            self._k[d] = max(1.0, 0.97 * k)
+            self._k[d] = max(K_MIN, 0.97 * k)
 
     def _set_ground(self, d, w0):
         """A car that rolls with no push is on a hill, not on easier ground,
@@ -850,30 +868,32 @@ class AdaptiveCore:
         elif total >= PROMOTE_GIVE_UP:
             self._promo = {}
 
-    def _steering_valid(self, theta):
+    def _steering_valid(self, theta, prior=None, v_op=None):
         """Signed geometry a steering fit must have: every cell on the servo's
-        side at rest and at speed, and the trim under half of any span."""
+        side and alive (over den_min) at rest and at speed, the four cells
+        consistent (sane_gain_cells leaves them alone), and the trim under half
+        of any span. The one check for publishing, saving and loading a model:
+        what is saved always loads."""
+        prior = self.prior_a0 if prior is None else prior
+        v_op = self.v_op if v_op is None else v_op
         if len(theta) != 6 or not finite(*theta) or theta[5] > 0.0:
             return False
-        sign = sgn(self.prior_a0)
-        for speed in (0.0, self.v_op):
+        if list(sane_gain_cells(theta[:4], prior)) != list(theta[:4]):
+            return False
+        sign = sgn(prior)
+        for speed in (0.0, v_op):
             for gain in theta[:4]:
                 span = sign * (gain + theta[5] * speed * speed)
-                if sign * gain <= 0.0 or span <= 0.0 or abs(theta[4]) >= 0.5 * span:
+                if span <= self.policy.den_min or abs(theta[4]) >= 0.5 * span:
                     return False
         return True
 
     def _establish_sign(self, sign):
-        """Lock the servo direction; cells still at the declared seed carry
-        no evidence and move to the signed prior so they cannot outvote it."""
+        """Lock the servo direction (and move unexcited cells with it)."""
         self.steer_sign = sign
         self.turning.prior_a0 = self.prior_a0
-        seed = self.policy.prior_a0
-        if self.prior_a0 != seed:
-            for theta in (self.lat.theta, self.lat_pub):
-                for k in range(4):
-                    if abs(theta[k] - seed) <= 0.1 * abs(seed):
-                        theta[k] = self.prior_a0
+        for theta in (self.lat.theta, self.lat_pub):
+            theta[:4] = _unseeded(theta[:4], self.policy.prior_a0, self.prior_a0)
 
     # -- control ---------------------------------------------------------------------------
 
@@ -882,7 +902,9 @@ class AdaptiveCore:
         (travel direction x steering side) cell."""
         p = self.policy
         v_floor = max(V_EFF_FLOOR_FRAC * self.v_op, 1e-3)
-        v_eff = cmd_v if abs(cmd_v) > v_floor else (sgn(v) or sgn(cmd_v) or 1.0) * max(abs(v), v_floor)
+        # The way the car is asked to go decides the direction: at a standing
+        # start the measured speed is odometry noise of either sign.
+        v_eff = cmd_v if abs(cmd_v) > v_floor else (sgn(cmd_v) or sgn(v) or 1.0) * max(abs(v), v_floor)
         # No more curvature than the car has that way, at the speed it is
         # about to do. Only that cell's limit: capping every turn at the
         # worst cell would keep the other cells from ever reaching lock.
@@ -960,10 +982,19 @@ class AdaptiveCore:
                 self.mode, self._start_since = 'steer_wait', None
                 return us, 0.0
             if self._start_since is None:
-                self._start_since, self._start_begin = self.now, None
+                self._start_since, self._start_begin, self._stuck_push = self.now, None, 0.0
             self.mode = 'start'
             cap = p.launch_effort_limit or LAUNCH_CAP
-            target = max(p.launch_floor, (1.0 + START_MARGIN) * self._k[want] * g)
+            # Still stuck under a push old enough that motion would have been
+            # seen by now: this start needs more than that push. Only this
+            # start, until it moves (_breakaway): a search that raised the
+            # ground (both ways) on every stuck tick climbed it to the start
+            # ceiling where the car never moved, was saved, and the next
+            # session's starts lunged.
+            acted = self.command_at(self.now - self.lag_used - self.odom_latency - 3.0 * self.dt)
+            if acted is not None:
+                self._stuck_push = max(self._stuck_push, want * acted[1])
+            target = max(p.launch_floor, (1.0 + START_MARGIN) * max(self._k[want] * g, self._stuck_push))
             if self._start_begin is None:
                 sd = math.sqrt(self._ground_P[want])
                 self._start_begin = min(target, max(p.launch_floor, (1.0 + START_MARGIN) * self._k[want]
@@ -976,16 +1007,9 @@ class AdaptiveCore:
             push = begin + (target - begin) * min(1.0, elapsed / approach) if approach else target
             wait = approach + self.lag_used + self.odom_latency + 3.0 * self.dt + target / p.max_drive_rate
             stuck = max(0.0, elapsed - wait)
-            # Still stuck under a push old enough that motion would have been
-            # seen by now: this ground takes at least that push to break free,
-            # so at least push / k to roll -- both ways, it is one ground.
-            acted = self.command_at(self.now - self.lag_used - self.odom_latency - 3.0 * self.dt)
-            if acted is not None and want * acted[1] > self._k[want] * g:
-                self._set_ground(want, want * acted[1] / self._k[want])
-                self._set_ground(-want, self.ground(-want) * self.ground(want) / g)
             self._hold_wire = push
             # The search goes at most START_SEARCH_MAX x the believed
-            # breakaway; the belief itself rises while it stays stuck.
+            # breakaway; this start's need rises while it stays stuck.
             return us, want * min(cap, START_SEARCH_MAX * target, push + START_SEARCH * stuck)
         # Rolling the asked way: hold this speed on this ground, and close the
         # gap to the speed the car will have when this command lands in about
@@ -1054,15 +1078,11 @@ class AdaptiveCore:
     # -- persistence -------------------------------------------------------------------------
 
     def plausible(self):
-        """Is the published steering model worth saving? A model learned while
-        an actuator was dead says the car cannot steer; saved, a wiring fault
-        becomes permanent. All four cells alive and sign-consistent."""
-        m, v2 = self.model, self.v_op ** 2
-        raw = (m.a0l, m.a0r, m.a0l_rev, m.a0r_rev)
-        spans = [abs(g + m.a2 * v2) for g in raw]
-        return (finite(*spans) and min(spans) > self.policy.den_min
-                and list(sane_gain_cells(raw, self.prior_a0)) == list(raw)
-                and not self.steering_fault)
+        """Is this worth saving? Only what the next start will load: the save
+        check is load_state itself. A model learned while an actuator was dead
+        says the car cannot steer (saved, a wiring fault becomes permanent),
+        and a throttle value outside its bounds is a damaged state."""
+        return not self.steering_fault and AdaptiveCore(self.policy).load_state(self.state())
 
     def state(self):
         """Everything worth carrying across a reboot (see load_state)."""
@@ -1089,9 +1109,10 @@ class AdaptiveCore:
 
     def load_state(self, d):
         """Restore a saved profile (versions 1-6). Returns False, changing
-        nothing, if it is not a valid profile. From version 5 the ground, drag
-        and b come from its hold curves and acceleration fit; before 5 only
-        steering, surface windows and trim are kept."""
+        nothing, if it is not a valid profile, its steering model included
+        (plausible() saves only what passes this). From version 5 the ground,
+        drag and b come from its hold curves and acceleration fit; before 5
+        only steering, surface windows and trim are kept."""
         if not isinstance(d, dict) or d.get('version') not in (1, 2, 3, 4, 5, 6):
             return False
         lat = d.get('lateral')
@@ -1120,15 +1141,20 @@ class AdaptiveCore:
             n_lat = 0
         # Ground, drag and b per direction: version 6 keys, else version 5's
         # hold curves (w0, w1) and acceleration fit.
-        per_dir = {'ground': {}, 'drag': {}, 'b': {}}
+        per_dir = {'ground': {}, 'drag': {}, 'b': {}, 'k': {}}
         if d['version'] >= 6:
-            for key, name in (('ground', 'ground'), ('drag', 'drag'), ('b', 'accel_per_wire')):
+            # Driving keeps every one of these in its bounds: a value outside
+            # is a damaged file, not the car.
+            for key, name, lo, hi in (('ground', 'ground', GROUND_MIN, GROUND_MAX), ('drag', 'drag', 0.0, 1.0),
+                                      ('b', 'accel_per_wire', B_MIN, B_MAX), ('k', 'breakaway_ratio', K_MIN, K_MAX)):
                 entry = d.get(name)
+                if key == 'k' and entry is None:
+                    continue                  # not measured yet
                 if not isinstance(entry, dict):
                     return False
                 for tag, direction in (('fwd', 1.0), ('rev', -1.0)):
                     value = entry.get(tag)
-                    if not finite(value) or value < 0.0:
+                    if not finite(value) or not lo <= value <= hi:
                         return False
                     per_dir[key][direction] = float(value)
         elif d['version'] == 5:
@@ -1144,6 +1170,13 @@ class AdaptiveCore:
                 b = response.get('b_' + tag) if isinstance(response, dict) else None
                 if finite(b) and b > 0.0:
                     per_dir['b'][direction] = float(b)
+        v_op = d.get('v_op')
+        v_op = float(v_op) if finite(v_op) and v_op > 0.0 else 0.0
+        sign = float(d['steer_sign']) if d.get('steer_sign') in (1, -1) else None
+        prior = p.prior_a0 if sign is None else sign * abs(p.prior_a0)
+        lat = _unseeded(lat[:4], p.prior_a0, prior) + lat[4:]
+        if not self._steering_valid(lat, prior, v_op):
+            return False
 
         # Valid: commit.
         self.turning = turning
@@ -1154,20 +1187,12 @@ class AdaptiveCore:
                 self.drag[direction] = clamp(per_dir['drag'][direction], 0.0, 1.0)
             if direction in per_dir['b']:
                 self.b[direction] = clamp(per_dir['b'][direction], B_MIN, B_MAX)
-        v_op = d.get('v_op')
-        self.v_op = float(v_op) if finite(v_op) and v_op > 0.0 else 0.0
-        self.turning.v_op = self.v_op
+            if direction in per_dir['k']:
+                self._k[direction] = per_dir['k'][direction]
+        self.v_op = self.turning.v_op = v_op
         self._update_gates()
-        sign = d.get('steer_sign')
-        if sign in (1, -1):
-            self._establish_sign(float(sign))
-            seed = p.prior_a0
-            lat = [self.prior_a0 if abs(c - seed) <= 0.1 * abs(seed) else c for c in lat[:4]] + lat[4:]
-        lat = list(sane_gain_cells(lat[:4], self.prior_a0)) + lat[4:]
-        if not self._steering_valid(lat):
-            lat, n_lat = [self.prior_a0] * 4 + [0.0, 0.0], 0
-            self.turning = TurningLimit(p)
-            self.turning.v_op, self.turning.prior_a0 = self.v_op, self.prior_a0
+        if sign is not None:
+            self._establish_sign(sign)
         self.lat.seed(lat, n_lat, P0)
         self.lat_pub, self.lat_pub_n = list(lat), n_lat
 
@@ -1183,11 +1208,6 @@ class AdaptiveCore:
         lag = d.get('throttle_delay', d.get('guess_lag'))
         if finite(lag) and 0.0 <= lag <= DELAYS[-1]:
             self._glag = nearest(float(lag))
-        ratio = d.get('breakaway_ratio')
-        for name, direction in (('fwd', 1.0), ('rev', -1.0)):
-            k = ratio.get(name) if isinstance(ratio, dict) else None
-            if finite(k) and 1.0 <= k <= 3.0:
-                self._k[direction] = float(k)
         trim = d.get('trim')
         for key, val in (trim.items() if isinstance(trim, dict) else ()):
             parts = key.split('_') if isinstance(key, str) else []
