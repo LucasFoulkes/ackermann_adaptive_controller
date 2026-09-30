@@ -113,6 +113,7 @@ class AdaptiveCore:
         self._gPvv = self._gPvg = 0.0
         self._g_odd = None                        # sign of the last odd miss, else None
         self._g_run = 0                           # odd misses in a row, that way
+        self._far_run, self._far_sign = 0, None   # misses beyond GUESS_GATE in a row, and their sign
         self._g_miss = deque(maxlen=GUESS_MISS_RECORD)   # the guess's recent squared misses
         self._v_pred = 0.0                        # the last predicted speed (debug)
         # The guess's own throttle delay: every candidate predicts each sample;
@@ -126,6 +127,11 @@ class AdaptiveCore:
         self._disp = deque(maxlen=64)             # (t, distance moved the pushed way) during a start
         self._start_begin = None                  # the push the current start began at
         self._stuck_push = 0.0                    # the most it has pushed without moving
+        self._at_cap_since = None                 # this start has pushed its ceiling since
+        self._start_rest_until = float('-inf')    # a start stuck at its ceiling lets off until then
+        self._launch_push = 0.0                   # |wire| that broke the last start free: its launch's ceiling
+        self._break_ground = None                 # (direction, ground before) when that start raised the ground
+        self._launch_taught = False               # its overshoot has taught the model already
         self.lunge = _Window(START_EVIDENCE)             # peak speed after breakaway
         self.launch_time = _Window(START_EVIDENCE)       # request at rest -> wheels turning
         self._lunge_until, self._lunge_peak = None, 0.0
@@ -507,11 +513,17 @@ class AdaptiveCore:
         self._roll_since = self._dir_since = now
         self._roll_dir = d = direction or sgn(self.v_seen) or 1.0
         self._still_since = None
+        # The push that moved it is this launch's ceiling (_control).
+        self._launch_push = abs(self.prev_ud) if d == self._wire_sign else 0.0
+        self._break_ground, self._launch_taught = None, False
         # It moved the pushed way only past what it pushed without moving:
         # this ground takes at least that push / k to roll (new ground,
         # grass), or it stalls again at once. Taken now that it moved, and
-        # this direction only (the stuck search itself teaches nothing).
+        # this direction only (the stuck search itself teaches nothing). If
+        # the launch then runs away, it was not the ground (something held
+        # the car, or the drive had no power): _launch_overshoot takes it back.
         if d == self._wire_sign and self._stuck_push > self._k[d] * self._g[d]:
+            self._break_ground = (d, self._g[d])
             self._set_ground(d, self._stuck_push / self._k[d])
         self._stuck_push = 0.0
         from_rest = any(abs(h[1]) < self.still for h in self._hist if h[0] >= now - 1.5)
@@ -626,6 +638,7 @@ class AdaptiveCore:
         if d != self._gd or self._gt is None:        # just broke free, or a new direction
             self._gv, self._gt, self._gd = y, t, d
             self._gPvv, self._gPvg, self._g_odd = R, 0.0, None
+            self._far_run, self._far_sign = 0, None
             return
         cov = [self._gPvv, self._gPvg, self._ground_P[d]]
         cands = [self._roll(self._gv, self._gt, t, lag=L) for L in DELAYS]
@@ -642,8 +655,16 @@ class AdaptiveCore:
         g0 = self.ground(d)
         # A reading far beyond anything plausible (an odometry glitch) does
         # not correct the guess on its own; it still counts toward a surprise,
-        # so new ground confirmed by the next reading still gets through.
-        wild = nu * nu > GUESS_GATE ** 2 * S and not (self._g_odd == sgn(nu) and self._g_run >= GROUND_SURPRISE_N - 1)
+        # so new ground confirmed by the next reading still gets through. So
+        # do far misses in a row the same way, whatever the model believes
+        # has acted: a glitch does not repeat, a model that is wrong does
+        # (with a delay learned too long, a launch never "acted" and every
+        # reading of it was a glitch: the guess never saw the car run away).
+        far = nu * nu > GUESS_GATE ** 2 * S
+        self._far_run = self._far_run + 1 if far and self._far_sign == sgn(nu) else (1 if far else 0)
+        self._far_sign = sgn(nu) if far else None
+        wild = far and not ((self._g_odd == sgn(nu) and self._g_run >= GROUND_SURPRISE_N - 1)
+                            or self._far_run >= GROUND_SURPRISE_N)
         if wild:
             self._gv, self._gPvv, self._gPvg, self._ground_P[d] = v, pvv, pvg, pgg
         else:
@@ -981,6 +1002,10 @@ class AdaptiveCore:
             if abs(us - self.qs) > self.steer_wait_tol:
                 self.mode, self._start_since = 'steer_wait', None
                 return us, 0.0
+            if self.now < self._start_rest_until:
+                # Stuck at the ceiling: let off, then a new start from below.
+                self.mode, self._start_since, self._at_cap_since = 'start', None, None
+                return us, 0.0
             if self._start_since is None:
                 self._start_since, self._start_begin, self._stuck_push = self.now, None, 0.0
             self.mode = 'start'
@@ -1010,7 +1035,21 @@ class AdaptiveCore:
             self._hold_wire = push
             # The search goes at most START_SEARCH_MAX x the believed
             # breakaway; this start's need rises while it stays stuck.
-            return us, want * min(cap, START_SEARCH_MAX * target, push + START_SEARCH * stuck)
+            u = min(cap, START_SEARCH_MAX * target, push + START_SEARCH * stuck)
+            # Never sit on the ceiling: a car that does not move under it is
+            # held (a wall, a hole) or has no drive, and when it gives it
+            # leaves at full push. Let off and try again from below.
+            if u < cap - 1e-9:
+                self._at_cap_since = None
+            elif self._at_cap_since is None:
+                self._at_cap_since = self.now
+            elif self.now - self._at_cap_since > STALL_BACKOFF_T:
+                self._start_rest_until = self.now + STALL_REST_T
+                self._start_since = self._at_cap_since = None
+                self.events.append(('start', f'no motion at the ceiling {cap:.2f} for {STALL_BACKOFF_T:.1f} s: '
+                                             f'letting off, trying again from below'))
+                return us, 0.0
+            return us, want * u
         # Rolling the asked way: hold this speed on this ground, and close the
         # gap to the speed the car will have when this command lands in about
         # PRED_T (b rounded up: a gain that assumes a stronger car is gentler).
@@ -1030,11 +1069,22 @@ class AdaptiveCore:
         if (self.now - self._launched_at < LAUNCH_GUARD_T
                 and want * sp > abs(cmd_v) * (1.0 + PREDICTED_OVERSHOOT)):
             u = 0.0
+        # Just broke free: never push harder than what moved it. The model
+        # may be wrong (a weak b, a long delay: the drive law then asks for
+        # far more), what just happened is not -- a person does not press on
+        # once the car gives.
+        if self.now - self._launched_at < LAUNCH_GUARD_T and self._launch_push >= MIN_PUSH:
+            u = min(u, self._launch_push)
         return us, want * clamp(u, 0.0, 1.0)
 
     def _stall_check(self, cmd_v, t):
-        """Reported only: motion wanted, none seen for STALL_TIME."""
-        if abs(cmd_v) <= self.stall_cmd_min or self.rolling or self._start_since is None:
+        """Reported only: motion wanted, none seen for STALL_TIME (or letting
+        off after a start stuck at its ceiling)."""
+        if abs(cmd_v) <= self.stall_cmd_min or self.rolling:
+            return False
+        if self.now < self._start_rest_until:
+            return True
+        if self._start_since is None:
             return False
         return t - self._start_since > STALL_TIME
 
@@ -1057,6 +1107,8 @@ class AdaptiveCore:
         over = d if d and self.v_fb * d > limit else 0.0
         if over and not self._overspeed_dir:
             self.n_overspeed += 1
+            if self.now - self._launched_at < LAUNCH_GUARD_T and over == self._roll_dir:
+                self._launch_overshoot(over)
         self._overspeed_dir = over
         if over:
             ud = over * min(ud * over, 0.0)
@@ -1065,6 +1117,32 @@ class AdaptiveCore:
             self.record_command(self.now, us, ud)
         return Output(steer=us, drive=ud, learning=learning, stalled=stalled,
                       v=self.v, psidot=self.psidot)
+
+    def _launch_overshoot(self, d):
+        """The car ran far past the request just after a start: the model that
+        shaped the launch expected much less. One such start is evidence, not
+        a glitch: if the start raised the ground from its stuck push, that was
+        wrong (something else held the car) and the ground goes back;
+        otherwise the car is stronger than b says, and b takes its biggest
+        step up at once (the gentle side: a model that thinks the car stronger
+        predicts more and pushes less)."""
+        if self._launch_taught:
+            return
+        self._launch_taught = True
+        name = 'forward' if d > 0 else 'reverse'
+        if self._break_ground is not None and self._break_ground[0] == d:
+            g = self._g[d]
+            self._set_ground(d, self._break_ground[1])
+            self.events.append((f'ground ({name})', f'the launch ran away: the stuck push was not the ground, '
+                                                   f'{g:.2f} -> {self._g[d]:.2f} wire'))
+        else:
+            old = self.b[d]
+            self.b[d] = clamp(old * B_STEPS[-1], B_MIN, B_MAX)
+            self._b_err[d].clear()
+            self._b_new[d] = 0
+            self.events.append((f'acceleration ({name})', f'the launch ran away: {old:.1f} -> {self.b[d]:.1f} '
+                                                          f'm/s^2 per wire'))
+        self._break_ground = None
 
     @staticmethod
     def _slew(prev, target, limit):
