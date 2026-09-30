@@ -1,6 +1,6 @@
 """Starts the way a person drives: press until it gives, never press on once it
 gives, let off when it will not give, believe what it sees when it keeps
-seeing it, and learn from one runaway launch.
+seeing it, and take back from one runaway launch only what it proves.
 
 The damaged profile is the robot's own of 2026-09-29 (a day on bad odometry):
 acceleration per wire 2.28 instead of 9.1, throttle delay 0.65 s instead of
@@ -36,7 +36,10 @@ def test_a_damaged_profile_overshoots_once_and_learns_from_it():
     about 0.4 s after the wheels turn, and a strong car under a push just
     over its breakaway is fast by then (1.21 m/s before these changes: the
     throttle then climbed on to 1.0). It lifts off within three readings, and
-    that one launch teaches it: every later start holds the request."""
+    its guess, seeing the launch, relearns the delay and the ground in it;
+    later starts stay near the request. b itself stays low here: steady
+    driving barely tells its candidates apart, and one launch cannot tell b
+    from the ground and the delay (test_a_launch_seen_late_does_not_teach_b)."""
     core, plant, t = learned_on_the_floor(b0=9.1)
     core.b[1.0], core._glag = plant.b0 / 4.0, 0.65
     core._g[1.0] *= 1.5
@@ -46,8 +49,8 @@ def test_a_damaged_profile_overshoots_once_and_learns_from_it():
         peaks.append(max(v))
         t, _, _ = trace(core, plant, (0.0, 0.0), 3.0, t)
     assert peaks[0] < 1.0, peaks
-    assert max(peaks[1:]) < 0.4 * 1.3 + 0.1, peaks
-    assert core.b[1.0] >= plant.b0 / 2.0 and core._glag <= 0.15
+    assert max(peaks[1:]) < 0.7, peaks                          # the robot's lunges: 0.9-1.4
+    assert core._glag <= 0.15
 
 
 def test_a_start_never_sits_on_the_ceiling():
@@ -103,12 +106,20 @@ def test_a_runaway_launch_takes_back_a_ground_it_raised_from_its_stuck_push():
     assert core.ground(1.0) == pytest.approx(ground, abs=0.05)
 
 
-def test_one_runaway_launch_teaches_b():
-    """No stuck ground to blame: the car is stronger than b says. b takes its
-    largest step at once, and only once per launch."""
-    core = AdaptiveCore()
-    core.b[1.0] = 2.28
-    core._launch_overshoot(1.0)
-    assert core.b[1.0] == pytest.approx(4.56)
-    core._launch_overshoot(1.0)
-    assert core.b[1.0] == pytest.approx(4.56)
+def test_a_launch_seen_late_does_not_teach_b():
+    """A fresh profile (priors) on the robot's strong car (2026-09-30): the
+    first start runs past the request because the odometry shows motion late,
+    not because the car is stronger than b says -- the prior 12 m/s^2 per
+    wire already thinks it stronger than it is (9.1). Doubling b for it
+    (12 -> 24) made every later push look held back, and the ground climbed
+    0.20 -> 0.43."""
+    core, plant = AdaptiveCore(), RobotPlant(b=(9.1, 0.0, -0.35))
+    plant.static, plant.kinetic = 1.3 * 9.1 / 4.5, 0.9 * 9.1 / 4.5
+    plant.odom_latency, plant.stamped = 0.4, True           # seen late: the plant's way to the robot's log
+    t = settle_sense(core, plant)
+    prior = core.b[1.0]
+    t, v, _ = trace(core, plant, (0.3, 0.0), 5.0, t)
+    assert core.n_overspeed >= 1, max(v)                        # the case: a first start that ran away
+    assert core.b[1.0] <= prior
+    assert not any('launch ran away' in what for _, what in core.events if 'acceleration' in _)
+

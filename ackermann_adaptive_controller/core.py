@@ -1119,13 +1119,16 @@ class AdaptiveCore:
                       v=self.v, psidot=self.psidot)
 
     def _launch_overshoot(self, d):
-        """The car ran far past the request just after a start: the model that
-        shaped the launch expected much less. One such start is evidence, not
-        a glitch: if the start raised the ground from its stuck push, that was
-        wrong (something else held the car) and the ground goes back;
-        otherwise the car is stronger than b says, and b takes its biggest
-        step up at once (the gentle side: a model that thinks the car stronger
-        predicts more and pushes less)."""
+        """The car ran far past the request just after a start. If the start
+        raised the ground from its stuck push, that was wrong (something else
+        held the car): the ground goes back at once -- the one thing a single
+        launch proves. Anything else it shows is b, the delay and the ground
+        together, and one launch cannot tell them apart (b x ground is the
+        model's friction; a delay still unlearned passes for a stronger car):
+        blamed on b, a fresh profile's 12 doubled to 24 on the robot
+        (2026-09-30) and every later push then looked held back (the ground
+        climbed 0.20 -> 0.43). Those are left to the guess, which sees launches
+        now (_guess: repeated far misses count)."""
         if self._launch_taught:
             return
         self._launch_taught = True
@@ -1135,13 +1138,6 @@ class AdaptiveCore:
             self._set_ground(d, self._break_ground[1])
             self.events.append((f'ground ({name})', f'the launch ran away: the stuck push was not the ground, '
                                                    f'{g:.2f} -> {self._g[d]:.2f} wire'))
-        else:
-            old = self.b[d]
-            self.b[d] = clamp(old * B_STEPS[-1], B_MIN, B_MAX)
-            self._b_err[d].clear()
-            self._b_new[d] = 0
-            self.events.append((f'acceleration ({name})', f'the launch ran away: {old:.1f} -> {self.b[d]:.1f} '
-                                                          f'm/s^2 per wire'))
         self._break_ground = None
 
     @staticmethod
