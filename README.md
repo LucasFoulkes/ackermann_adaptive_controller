@@ -25,7 +25,8 @@ as ordinary driving provides evidence.
   driver wrote to the serial link. These, not the controller's own outputs, are
   what the model learns from. Missing or disconnected delivery stops actuation
   and suspends learning.
-- Out: the two actuator commands (`Float32`, republished at 50 Hz);
+- Out: the two actuator commands (`Float32`, published after each odometry step and
+  republished at 10 Hz);
   `~/capability` (`ackermann_interfaces/VehicleCapability`, latched, 1 Hz and
   on change: `min_turning_radius` per travel direction and side and the
   worst of them, `turning_confirmed`,

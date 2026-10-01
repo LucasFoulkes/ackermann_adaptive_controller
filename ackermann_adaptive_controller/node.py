@@ -5,8 +5,8 @@
 """ROS transport for the adaptive Ackermann controller (all I/O lives here).
 
 Learning and control run on each new odometry sample (its gravity-aligned
-orientation also gives the road grade); the outputs are republished at 50 Hz so the Pico's
-watchdog never expires mid-drive.
+orientation also gives the road grade); the outputs go out right after each step, and are
+republished at PUBLISH_HZ so the driver's input timeout never expires mid-drive.
 """
 
 import math
@@ -39,7 +39,11 @@ import yaml
 from .core import MODES, RUN, AdaptiveCore, Policy, finite
 from .policy import GRAVITY
 
-PUBLISH_HZ = 50.0
+# Outputs go out as soon as an odometry step computes them; this timer only keeps them alive for
+# the driver (its input timeout is 0.25 s) and stops them when odometry or commands go stale. At
+# 50 Hz it, with the driver's 50 Hz state, was most of this node's CPU: rclpy's executor rebuilding
+# its wait set on every wake-up, not the learning (0.2 ms per step), 2026-09-30.
+PUBLISH_HZ = 10.0
 
 # Policy fields exposed as ROS parameters (defaults from Policy, so the two
 # cannot drift apart).
@@ -215,6 +219,7 @@ class AckermannAdaptiveController(Node):
             v_meas=v_meas, psidot_meas=psidot_meas, passive=not self.active,
             z=pose.position.z, fwd=forward_axis(q.x, q.y, q.z, q.w), latency=now - t)
         self.out_steer, self.out_drive = out.steer, out.drive
+        self.on_publish_tick()                         # out now, not at the next tick
         for what, happened in self.core.events:      # what learning settled or re-opened
             self.get_logger().info(f'{what}: {happened}')
         self.core.events.clear()
@@ -276,7 +281,8 @@ class AckermannAdaptiveController(Node):
                 and self.health.fresh(self._now()))
 
     def on_publish_tick(self):
-        """Republish at 50 Hz so the Pico watchdog never expires mid-drive."""
+        """Publish the outputs (after each odometry step, and at PUBLISH_HZ so the driver's input
+        timeout never expires mid-drive), or zeros when odometry or commands are stale."""
         if not self.active:
             return
         if not self._odom_fresh() or not self.delivery.fresh(self._now()):
