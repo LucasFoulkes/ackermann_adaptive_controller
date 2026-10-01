@@ -12,7 +12,7 @@ import pytest
 from ackermann_adaptive_controller.core import AdaptiveCore
 from ackermann_adaptive_controller.policy import Policy, STALL_BACKOFF_T
 from plant import RobotPlant, drive, settle_sense
-from test_throttle import stop_go, trace
+from test_throttle import stop_go, trace, truth
 
 
 def learned_on_the_floor(policy=None, b0=4.5):
@@ -51,6 +51,29 @@ def test_a_damaged_profile_overshoots_once_and_learns_from_it():
     assert peaks[0] < 1.0, peaks
     assert max(peaks[1:]) < 0.7, peaks                          # the robot's lunges: 0.9-1.4
     assert core._glag <= 0.15
+
+
+def test_the_breakaway_is_learned_as_breakaway_not_as_ground():
+    """drive17 (2026-10-01): the robot's breakaway ratio had sunk to its floor (1.07 forward, 1.00
+    reverse) where the car broke free at ~0.30 wire and rolled on ~0.20 (~1.5). Every start began
+    at 0.13-0.17 and searched up for ~1.2 s. A start that had to search first raised the ground to
+    its push, so k's own check then read 'moved on its first push' and lowered k 3%: each start
+    raised the ground (which rolling took back down) and lowered k. Started from the robot's 1.0,
+    starts bring k back up to what breaking free takes here (~1.6 over the ground this car's
+    rolling teaches) and most of them roll within ~0.5 s. One in about three still searches: each
+    quick start lowers k 3% to check it is still needed (a car on easier ground must not lunge)."""
+    core, plant, t = learned_on_the_floor()
+    core._k[1.0] = 1.0
+    waits, peaks = [], []
+    for _ in range(14):
+        t, v, _ = trace(core, plant, (0.4, 0.0), 6.0, t)
+        waits.append(next(i for i, s in enumerate(v) if s > 0.05) * 0.1)
+        peaks.append(max(v))
+        t, _, _ = trace(core, plant, (0.0, 0.0), 3.0, t)
+    assert core._k[1.0] > 1.4, core._k[1.0]
+    assert core.ground(1.0) == pytest.approx(truth(plant, 0.4), abs=0.05)
+    assert sorted(waits[-6:])[3] < 0.65, waits               # the robot: ~1.3 s, every start
+    assert max(peaks) < 0.5, peaks                           # and no lunges for it
 
 
 def test_a_start_never_sits_on_the_ceiling():

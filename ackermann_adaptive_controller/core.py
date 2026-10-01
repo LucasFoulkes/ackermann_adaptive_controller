@@ -534,6 +534,14 @@ class AdaptiveCore:
         # The push that moved it is this launch's ceiling (_control).
         self._launch_push = abs(self.prev_ud) if d == self._wire_sign else 0.0
         self._break_ground, self._launch_taught = None, False
+        # What breaking free took, per unit of the ground as it was before this start. First:
+        # the other way round, a start that had to search raised the ground to its push, k then
+        # read 'moved on its first push' and dropped 3%, and rolling took the ground back down;
+        # start after start k sank to its floor (drive17, 2026-10-01: 1.07 and 1.00 where the car
+        # broke free at ~0.30 and rolled on ~0.20; each start searched ~1.2 s).
+        from_rest = any(abs(h[1]) < self.still for h in self._hist if h[0] >= now - 1.5)
+        if from_rest:
+            self._learn_k(d, now)
         # It moved the pushed way only past what it pushed without moving:
         # this ground takes at least that push / k to roll (new ground,
         # grass), or it stalls again at once. Taken now that it moved, and
@@ -544,9 +552,6 @@ class AdaptiveCore:
             self._break_ground = (d, self._g[d])
             self._set_ground(d, self._stuck_push / self._k[d])
         self._stuck_push = 0.0
-        from_rest = any(abs(h[1]) < self.still for h in self._hist if h[0] >= now - 1.5)
-        if from_rest:
-            self._learn_k(d, now)
         self._disp.clear()
 
     def _track_stop(self, t, u):
