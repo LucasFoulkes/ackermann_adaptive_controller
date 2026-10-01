@@ -123,3 +123,27 @@ def test_a_launch_seen_late_does_not_teach_b():
     assert core.b[1.0] <= prior
     assert not any('launch ran away' in what for _, what in core.events if 'acceleration' in _)
 
+
+
+@pytest.mark.parametrize('way', (1.0, -1.0))
+def test_a_car_stopped_under_a_light_push_is_started_again(way):
+    """drive9 (2026-09-30): MPPI asked 0.14-0.20 m/s; the car came to rest
+    while the holding wire (~0.16) stayed on, and then stood 7.5 s and 10.7 s:
+    its odometry read 0.000 throughout, but 'rolling' came back every half
+    second -- the distance moved was measured from where the car rested
+    before its last move, not from where it stopped -- so it stayed on the
+    holding wire and never pushed a start."""
+    core, plant, t = learned_on_the_floor()
+    t, _, _ = trace(core, plant, (way * 0.15, 0.0), 5.0, t)
+    assert core.rolling
+    static = plant.static
+    plant.static, plant.v, plant.accel = 100.0, 0.0, 0.0   # held: not a millimetre of motion
+    seen_rest, relatched = False, 0
+    for _ in range(30):
+        t, _, _ = trace(core, plant, (way * 0.15, 0.0), 0.1, t)
+        relatched += seen_rest and core.rolling
+        seen_rest = seen_rest or not core.rolling
+    assert seen_rest and relatched == 0, f'rolling again {relatched} times while held still'
+    plant.static = static                      # free again, but at rest: a start is needed
+    t, v, _ = trace(core, plant, (way * 0.15, 0.0), 5.0, t)
+    assert max(abs(s) for s in v) > 0.05, 'never started again'

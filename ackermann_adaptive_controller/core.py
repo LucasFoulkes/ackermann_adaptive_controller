@@ -457,6 +457,14 @@ class AdaptiveCore:
             self._still_since = t if self._still_since is None else self._still_since
             if t - self._still_since > 0.3:
                 self.rolling = False
+                # A start is measured from where it stopped. The rest pose was only
+                # renewed with the wire off, so a car that came to rest under a light
+                # push measured from where it rested before its last move, broke away
+                # again on the spot, every half second, without moving (drive9,
+                # 2026-09-30: odometry 0.000 for 7.5 s and 10.7 s, 'rolling' each time,
+                # the launch cap holding the wire at 0.16 under the breakaway).
+                self._rest_pose = self._pose
+                self._disp.clear()
         else:
             self._still_since = None
         d = sgn(self.v_fast)
