@@ -179,6 +179,7 @@ class AdaptiveCore:
         self._roll_run = 0
         self._roll_since = self._dir_since = self._still_since = None
         self._roll_dir = 0.0
+        self._against = 0                         # samples in a row saying the other way
 
         # Control.
         self.mode = 'stop'
@@ -188,6 +189,7 @@ class AdaptiveCore:
         self.prev_us = self.prev_ud = 0.0
         self._cmd_dir = 0.0
         self._neutral_until = float('-inf')
+        self._neutral_for = 0.0                   # the direction that pause at neutral comes before
         self._start_since = None                  # wanted at rest since
         self._saturated = 0.0
         self._overspeed_dir, self.n_overspeed = 0.0, 0
@@ -469,9 +471,17 @@ class AdaptiveCore:
             self._still_since = None
         d = sgn(self.v_fast)
         if d and abs(self.v_fast) > 0.6 * self.gate_d and d != self._roll_dir:
-            if self._roll_dir:
-                self._dir_since = self.now     # a direction change is a transient for steering
-            self._roll_dir = d
+            # The other way only once two samples say so: a camera pose off by ~3 cm for one
+            # frame reads as -0.3 m/s while driving forward at 0.15, and taken as rolling the
+            # wrong way it braked the car to a stop (drive9, 2026-09-30: six times in 141 s).
+            self._against = self._against + 1 if sgn(v) == d else 0
+            if self._against >= 2 or not self._roll_dir:
+                if self._roll_dir:
+                    self._dir_since = self.now     # a direction change is a transient for steering
+                self._roll_dir = d
+                self._against = 0
+        else:
+            self._against = 0
 
     def _see_motion(self, t, v):
         """The speed the odometry can vouch for, v_seen: on a quiet floor the
@@ -997,9 +1007,12 @@ class AdaptiveCore:
             brake = not self.stopping.coast_is_quicker(moving, abs(v))
             if brake or self.mode != 'coast':
                 self._neutral_until = self.now + NEUTRAL_DWELL
+            self._neutral_for = want
             self.mode, self._start_since = ('brake' if brake else 'coast'), None
             return self.prev_us, (-moving * min(BRAKE_MAX, BRAKE_GAIN * abs(v)) if brake else 0.0)
-        if self.now < self._neutral_until:
+        # The pause comes before the other way only: a reverse request one tick long, then
+        # forward again, left the full 0.4 s at zero and stopped a car at 0.15 m/s (2026-09-30).
+        if self.now < self._neutral_until and want == self._neutral_for:
             self.mode = 'neutral'
             return us, 0.0
         g = self.ground(want)
