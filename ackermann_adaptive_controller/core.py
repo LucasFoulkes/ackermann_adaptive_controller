@@ -300,8 +300,11 @@ class AdaptiveCore:
 
     def pause_learning(self, t):
         """Skip samples straddling a sensor interruption: no steady window or
-        steering sample may span it."""
+        steering sample may span it. The output was zero meanwhile: a start
+        begins again from below (its ramp is timed from when it began, and an
+        interrupted one went straight on to its search)."""
         self._learning_after = max(self._learning_after, t + self.dt)
+        self._start_since = self._at_cap_since = None
         self._gd = 0.0
         self._hist.clear()
         self._promo = {}

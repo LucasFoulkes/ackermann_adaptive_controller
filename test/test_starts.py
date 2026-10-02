@@ -170,3 +170,19 @@ def test_a_car_stopped_under_a_light_push_is_started_again(way):
     plant.static = static                      # free again, but at rest: a start is needed
     t, v, _ = trace(core, plant, (way * 0.15, 0.0), 5.0, t)
     assert max(abs(s) for s in v) > 0.05, 'never started again'
+
+
+def test_a_start_interrupted_by_an_odometry_gap_begins_again_from_below():
+    """The start's ramp is timed from when it began: after a gap in the
+    odometry (output zero meanwhile) it went straight to its search level --
+    0.47 a tick after the gap where it had reached 0.28 before it."""
+    core, plant = AdaptiveCore(Policy(launch_effort_limit=1.0)), RobotPlant()
+    plant.static = 100.0                       # held: the start keeps searching
+    t = settle_sense(core, plant)
+    t, _, outs = trace(core, plant, (0.4, 0.0), 0.6, t)
+    before = max(o.drive for o in outs)
+    for _ in range(10):                        # 1 s without odometry: the node sends zeros
+        plant.step(0.0, 0.0, 0.1)
+        t += 0.1
+    t, _, outs = trace(core, plant, (0.4, 0.0), 0.6, t)       # as long as before it
+    assert max(o.drive for o in outs) <= before + 0.02, [round(o.drive, 2) for o in outs]
