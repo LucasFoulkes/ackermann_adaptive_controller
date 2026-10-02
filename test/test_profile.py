@@ -131,7 +131,7 @@ def test_a_dead_steering_model_is_never_saved():
 @pytest.mark.parametrize('damage', [
     lambda c: c.lat_pub.__setitem__(4, 0.7),                 # trim over half the span: saved once, then
                                                              # every load reset the steering to the prior
-    lambda c: c._g.__setitem__(-1.0, float('nan')),
+    lambda c: (c._flat[-1.0].clear(), c._g_kept.__setitem__(-1.0, float('nan'))),   # the ground it keeps
     lambda c: c._k.__setitem__(1.0, 3.5),
 ])
 def test_only_what_loads_again_is_saved(damage):
@@ -184,3 +184,11 @@ def test_a_version_5_profile_keeps_its_ground_drag_and_acceleration():
     assert core.load_state(d)
     assert core.ground(1.0) == GROUND_MIN and core.ground(-1.0) == pytest.approx(0.28)
     assert core.drag[1.0] == pytest.approx(0.11) and (core.b[1.0], core.b[-1.0]) == (9.3, 17.6)
+
+
+def test_a_damaged_live_ground_is_not_saved_either():
+    """The profile keeps the flat ground, not the live one; a live one out of its bounds is
+    still a damaged state, and nothing is saved from it."""
+    core = trained()
+    core._g[-1.0] = float('nan')
+    assert not core.plausible()

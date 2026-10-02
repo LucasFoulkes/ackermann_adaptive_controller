@@ -158,6 +158,16 @@ direction the `ground`, `drag`, `accel_per_wire` and `breakaway_ratio`, the
 an acceleration fit) loads as ground, drag and b; versions 1-4 load their
 measured parts; a file without `turning` has none measured yet.
 
+The `ground` kept is the flat one, not the live one: the live ground carries
+hills (there is no gravity term), obstacles pushed against and the misses of
+stops, which the car needs to climb and keep going, but which made the next
+session's starts on the flat lunge. Kept is the median of the last
+`FLAT_RECORD` samples of pushed rolling on the level (no grade over
+`SLOPE_SKIP` for `FLAT_SETTLE_T`), each held back `EVIDENCE_HOLD_T` and
+dropped if the car then came to rest under the push; with fewer than
+`FLAT_MIN`, what was loaded. Coming to rest under a push also takes the live
+ground back to what it was before the car slowed.
+
 ## Code
 
 - `node.py`, `nav2_capability_bridge.py`: the two nodes, all ROS I/O.

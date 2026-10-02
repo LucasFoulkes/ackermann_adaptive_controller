@@ -126,6 +126,13 @@ B_MIN, B_MAX = 1.0, 40.0
 GUESS_B_MIN = 90         # samples (~6 s of pushed rolling) before b may move a step (the record
 GUESS_B_EVERY = 15       # starts over after each), checked this often
 GROUND_PRIOR = 0.2       # wire: the ground before anything is known
+# What the profile keeps is the ground on the flat, not the live one (hills, obstacles, stops):
+FLAT_SETTLE_T = 3.0      # s with no grade over SLOPE_SKIP before pushed rolling is the surface...
+EVIDENCE_HOLD_T = 1.5    # s a sample of it is held back: dropped if the car then comes to rest
+                         # under the push (an obstacle, a stall)
+FLAT_EVERY = 0.25        # s between the samples kept...
+FLAT_RECORD = 120        # ...the last this many (30 s of such driving): their median is kept
+FLAT_MIN = 8             # fewer: the profile keeps what it loaded
 START_MOVE_MIN = 0.015   # m: moving the pushed way this far is a start (more where the odometry is noisy)
 
 # -- throttle: starts, reversals, safety -----------------------------------------

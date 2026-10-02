@@ -39,6 +39,8 @@ class Plant:
     pitch_noise = 0.0 # attitude noise on the reported pitch, radians
     pitch_bias = 0.0  # visual-odometry pitch drift, radians
     rev_drive_scale = 1.0  # throttle gain multiplier for qd < 0 (an ESC's reverse)
+    brake = 0.0       # 1/s: at zero duty an H-bridge (the robot's BTS7960) shorts the motor: it
+                      # brakes the car by brake * v (back-EMF), on top of the friction
     odom_latency = 0.0  # s the reported pose lags the vehicle (VO pipeline)
     sway = 0.0        # m sd: the body rocks on its tyres under throttle (grass) and
                       # the camera with it: frame-to-frame jitter in the reported
@@ -75,6 +77,8 @@ class Plant:
             - self.G * math.sin(self.theta)
         if self.v != 0.0 and self.kinetic:
             vdot -= math.copysign(self.kinetic, self.v)
+        if self.brake and abs(self.qd) < 0.03:
+            vdot -= self.brake * self.v
         v_new = self.v + vdot * dt
         if self.kinetic and v_new * self.v < 0.0 and abs(ud) < 0.05:
             v_new = 0.0            # friction stops it, does not reverse it

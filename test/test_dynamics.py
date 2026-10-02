@@ -66,7 +66,7 @@ def test_the_steering_delay_of_the_car_is_learned():
 def test_what_was_learned_survives_a_restart():
     core = AdaptiveCore()
     core._glag, core.b[1.0], core.odom_latency, core._k[1.0] = 0.05, 7.0, 0.12, 1.3
-    core._set_ground(1.0, 0.31)
+    core._g_kept[1.0] = 0.31                       # the flat ground the profile keeps (flat_ground)
     core.steer_delay.delay = core.lat_delay = 0.15
     again = AdaptiveCore()
     assert again.load_state(core.state())

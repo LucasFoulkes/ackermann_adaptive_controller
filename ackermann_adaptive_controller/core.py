@@ -105,6 +105,10 @@ class AdaptiveCore:
         self.drag = {1.0: HOLD_W1_PRIOR, -1.0: HOLD_W1_PRIOR}
         self.b = {1.0: B_PRIOR, -1.0: B_PRIOR}
         self._ground_told = {}                    # w0 last told in the log, per direction
+        self._g_kept = dict(self._g)              # the flat ground loaded (or the prior): kept until measured
+        self._flat = {1.0: deque(maxlen=FLAT_RECORD), -1.0: deque(maxlen=FLAT_RECORD)}   # (t, ground) level, no stall
+        self._held = deque()                      # (t, direction, ground): held back (_hold_ground)
+        self._slope_seen = -math.inf              # last time the grade was over SLOPE_SKIP
         self._ground_P = {1.0: GROUND_START_SD ** 2, -1.0: GROUND_START_SD ** 2}   # its variance
         self._k = {1.0: K_PRIOR, -1.0: K_PRIOR}   # breakaway / rolling wire, per direction
         # The guess (once b is known): signed speed at the stamp self._gt, with
@@ -343,6 +347,8 @@ class AdaptiveCore:
         if fwd is not None:
             k = clamp(dt / SENSOR_TAU, 0.05, 0.6)
             self.grade = clamp(self.grade + k * (-fwd[2] - self.grade), -MAX_GRADE, MAX_GRADE)
+            if abs(self.grade) >= SLOPE_SKIP:
+                self._slope_seen = t
         if self.phase == SENSE:
             return self._sense(t, v, dt)
         if dt > 5.0 * self.dt:
@@ -364,6 +370,7 @@ class AdaptiveCore:
                 c = self._us_cand[i]
                 self._us_cand[i] = u[0] if c is None else c + self.alpha * (u[0] - c)
         self._guess(t, v)
+        self._commit_ground(t)
         self._track_stop(t, self.command_at(t - self._glag))
         if self._us_cand[DELAYS.index(self.lat_delay)] is not None:
             self._us_f = self._us_cand[DELAYS.index(self.lat_delay)]
@@ -484,6 +491,9 @@ class AdaptiveCore:
                 # the launch cap holding the wire at 0.16 under the breakaway).
                 self._rest_pose = self._pose
                 self._disp.clear()
+                u = self.command_at(t - self._glag)
+                if u is not None and self._roll_dir * u[1] >= MIN_PUSH:
+                    self._stalled_under_push()
         else:
             self._still_since = None
         d = sgn(self.v_fast)
@@ -658,8 +668,10 @@ class AdaptiveCore:
     def _guess(self, t, y):
         """One odometry sample: predict the speed at its stamp from the wire
         actually sent, compare, correct. The ground of the direction of travel
-        is corrected through the speed's dependence on it -- only while the
-        wire pushes (coasting, braking or stuck it cannot be seen).
+        is corrected through the speed's dependence on it, which only a push
+        creates; coasting and braking still correct it through what the speed
+        kept of that dependence (what the profile keeps is the flat ground,
+        from pushed samples only: flat_ground).
         GROUND_SURPRISE_N misses in a row beyond GROUND_SURPRISE of what was
         expected, the same way, are new ground, set from the last stretch of
         pushed driving as a whole. Every candidate delay and b predict the
@@ -735,6 +747,7 @@ class AdaptiveCore:
                 self._gPvg = 0.0
         if settled:                                # only samples that can see the ground count
             self._g_odd = sgn(nu) if odd else None
+            self._hold_ground(t, d)
 
     def _ground_from_window(self, d, t):
         """(ground, its variance) from the last GROUND_SET_WINDOW of rolling
@@ -793,6 +806,54 @@ class AdaptiveCore:
             self.events.append((f"acceleration ({'forward' if d > 0 else 'reverse'})",
                                 f'{old:.1f} -> {self.b[d]:.1f} m/s^2 per wire: predicts the speed '
                                 f'{math.sqrt(sums[cur] / sums[best]):.2f}x better'))
+
+    # -- what the profile keeps: the ground on the flat ------------------------------------------
+    # The live ground is everything the guess has seen: a hill (no gravity term: it is ground
+    # that takes more), an obstacle the car pushed against, the misses of its stops. The car
+    # needs that to climb and to keep going. Saved, it was the next session's ground on the
+    # flat, and the starts there lunged (0.66 m/s asked 0.3, after three 12 deg legs).
+
+    @property
+    def level(self):
+        """No grade over SLOPE_SKIP for FLAT_SETTLE_T: what the car does now is the
+        surface, not a hill (nor what the guess still carries from one)."""
+        return self.now - self._slope_seen > FLAT_SETTLE_T
+
+    def _hold_ground(self, t, d):
+        """One sample of pushed rolling on the level: the ground the guess now holds,
+        held back EVIDENCE_HOLD_T -- a car that then comes to rest under the push (an
+        obstacle, a stall) taught nothing on its way there (_stalled_under_push)."""
+        if self.level and finite(self._g[d]):
+            self._held.append((t, d, self._g[d]))
+
+    def _commit_ground(self, t):
+        """Held samples no stall followed: the flat ground is the median of the last
+        FLAT_RECORD of them (FLAT_EVERY apart)."""
+        while self._held and self._held[0][0] < t - EVIDENCE_HOLD_T:
+            ts, d, g = self._held.popleft()
+            rec = self._flat[d]
+            if not rec or ts - rec[-1][0] >= FLAT_EVERY:
+                rec.append((ts, g))
+
+    def _stalled_under_push(self):
+        """Came to rest with the wire pushing (an obstacle, a push too light for new
+        ground or a hill): the samples held back are dropped, and the live ground goes
+        back to what it was before them -- it rose as the car slowed, and the next start
+        searches for what it needs anyway."""
+        d = self._roll_dir
+        before = next((g for _, dd, g in self._held if dd == d), None)
+        self._held.clear()
+        if before is not None and before < self._g[d]:
+            self._set_ground(d, before)
+
+    def flat_ground(self, d):
+        """The ground the profile keeps: the median of the level, pushed rolling that
+        no stall followed (FLAT_MIN samples at least), else what was loaded (or the
+        prior)."""
+        rec = self._flat[d]
+        if len(rec) >= FLAT_MIN:
+            return statistics.median(g for _, g in rec)
+        return self._g_kept[d]
 
     def _learn_k(self, d, now):
         """A start just broke free: what it took, per unit of rolling wire.
@@ -1223,8 +1284,10 @@ class AdaptiveCore:
         """Is this worth saving? Only what the next start will load: the save
         check is load_state itself. A model learned while an actuator was dead
         says the car cannot steer (saved, a wiring fault becomes permanent),
-        and a throttle value outside its bounds is a damaged state."""
-        return not self.steering_fault and AdaptiveCore(self.policy).load_state(self.state())
+        and a throttle value outside its bounds is a damaged state -- the live
+        ground too, though the profile keeps the flat one."""
+        return (not self.steering_fault and all(GROUND_MIN <= g <= GROUND_MAX for g in self._g.values())
+                and AdaptiveCore(self.policy).load_state(self.state()))
 
     def state(self):
         """Everything worth carrying across a reboot (see load_state)."""
@@ -1239,7 +1302,7 @@ class AdaptiveCore:
             'steer_sign': self.steer_sign,
             'trim': self.trim_cells(),
             'turning': self.turning.state(),
-            'ground': {'fwd': self._g[1.0], 'rev': self._g[-1.0]},
+            'ground': {'fwd': self.flat_ground(1.0), 'rev': self.flat_ground(-1.0)},   # not the live one
             'drag': {'fwd': self.drag[1.0], 'rev': self.drag[-1.0]},
             'accel_per_wire': {'fwd': self.b[1.0], 'rev': self.b[-1.0]},
             'lunge': list(self.lunge.vals),
@@ -1325,6 +1388,8 @@ class AdaptiveCore:
         for direction in (1.0, -1.0):
             if direction in per_dir['ground']:
                 self._g[direction] = clamp(per_dir['ground'][direction], GROUND_MIN, GROUND_MAX)
+                self._g_kept[direction] = self._g[direction]
+                self._flat[direction].clear()
             if direction in per_dir['drag']:
                 self.drag[direction] = clamp(per_dir['drag'][direction], 0.0, 1.0)
             if direction in per_dir['b']:
