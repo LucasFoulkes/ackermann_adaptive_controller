@@ -114,7 +114,6 @@ START_APPROACH = 0.5     # s: unsure of the ground (after a restart), it reaches
 START_SEARCH_MAX = 1.5   # a stuck start pushes at most this x the believed breakaway (which rises while stuck)
 K_PRIOR = 1.45           # breakaway / rolling wire before starts have measured it
 K_MIN, K_MAX = 1.0, 3.0  # ...and the range it is learned (and saved) in
-K_LEARN_SD = 0.06        # wire: the ground known this well before a start may teach k
 COAST0 = 1.0             # m/s^2: coasting deceleration before stops have measured it
 GUESS_LAG_RECORD = 450   # samples (~30 s of pushed rolling) the guess's delay is chosen on...
 GUESS_LAG_MIN = 150

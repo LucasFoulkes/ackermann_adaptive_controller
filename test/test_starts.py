@@ -244,3 +244,38 @@ def test_a_held_car_that_gives_is_not_pushed_on_once_it_is_seen_moving():
     for hold, before, at_seen, seen, peak in report:
         assert at_seen <= before + 1e-6, report             # seen moving: the push does not go on rising
         assert peak <= max(0.4 * 1.5 + 0.1, seen + 0.5), report
+
+
+def test_a_start_on_a_hill_teaches_no_breakaway():
+    """Uphill from rest it takes about twice the push to break free (6 deg here): that is the
+    hill, not the surface. k was learned from it all the same (raised 10% per start)."""
+    from plant import ramp
+    core, plant, t = learned_on_the_floor()
+    plant.ramp = ramp(plant.x - 1.0, 3.0, 6.0)                # standing on the climb
+    t, _, _ = trace(core, plant, (0.0, 0.0), 4.0, t)            # the grade is read at rest
+    k = dict(core._k)
+    t, v, _ = trace(core, plant, (0.4, 0.0), 6.0, t)
+    assert max(v) > 0.1                                         # it did start
+    assert core._k == k
+
+
+def test_the_first_start_after_a_restart_teaches_no_breakaway():
+    """Its ground is the loaded one -- maybe another surface's -- and what the start finds is
+    as much the ground's as k's. Once rolling has measured the ground, starts teach k again.
+    (The gate was the ground's sd under K_LEARN_SD 0.06; it starts at 0.05 after
+    a restart, and every stop grows it back to about that: it never held a start back.)"""
+    import yaml
+    core, plant, t = learned_on_the_floor()
+    saved = core.state()
+    saved['breakaway_ratio']['fwd'] = 1.0                        # the robot's sunk k (drive17)
+    core = AdaptiveCore()
+    assert core.load_state(yaml.safe_load(yaml.safe_dump(saved)))
+    plant.v = 0.0
+    t = settle_sense(core, plant)
+    t, _, _ = trace(core, plant, (0.4, 0.0), 6.0, t)
+    assert core._k[1.0] == 1.0
+    t, _, _ = trace(core, plant, (0.0, 0.0), 3.0, t)
+    for _ in range(3):
+        t, _, _ = trace(core, plant, (0.4, 0.0), 6.0, t)
+        t, _, _ = trace(core, plant, (0.0, 0.0), 3.0, t)
+    assert core._k[1.0] > 1.0

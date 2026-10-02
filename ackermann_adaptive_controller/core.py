@@ -106,6 +106,7 @@ class AdaptiveCore:
         self.b = {1.0: B_PRIOR, -1.0: B_PRIOR}
         self._ground_told = {}                    # w0 last told in the log, per direction
         self._g_kept = dict(self._g)              # the flat ground loaded (or the prior): kept until measured
+        self._g_loaded = {1.0: False, -1.0: False}   # the ground came from a profile (another session)
         self._flat = {1.0: deque(maxlen=FLAT_RECORD), -1.0: deque(maxlen=FLAT_RECORD)}   # (t, ground) level, no stall
         self._held = deque()                      # (t, direction, ground): held back (_hold_ground)
         self._slope_seen = -math.inf              # last time the grade was over SLOPE_SKIP
@@ -857,11 +858,19 @@ class AdaptiveCore:
 
     def _learn_k(self, d, now):
         """A start just broke free: what it took, per unit of rolling wire.
-        Only when the ground is well known (else the surprise is the ground's).
-        A start that had to raise its push measures k; one that moved on its
-        first push says k may be lower, so the next one tries a little less."""
+        Only on the level (a hill is not the surface: an uphill start takes
+        more, a downhill one less), and on a ground loaded from a profile only
+        once rolling has measured it this session (FLAT_MIN samples): until
+        then it may be another surface's (the last session's), and what the
+        start finds is the ground's. (A new car's prior ground is as unsure,
+        but its k is the prior too: its first starts are how it learns.) The
+        ground's own sd did not tell: every stop grows it back to ~0.05, a
+        restart's, under the 0.06 the gate was. A start
+        that had to raise its push measures k; one that moved on its first
+        push says k may be lower, so the next one tries a little less."""
         g = self.ground(d)
-        if self._start_begin is None or math.sqrt(self._ground_P[d]) > K_LEARN_SD:
+        if (self._start_begin is None or not self.level
+                or (self._g_loaded[d] and len(self._flat[d]) < FLAT_MIN)):
             return
         # When it really broke free: the last moment it had not moved yet.
         t_break = now
@@ -1390,6 +1399,7 @@ class AdaptiveCore:
                 self._g[direction] = clamp(per_dir['ground'][direction], GROUND_MIN, GROUND_MAX)
                 self._g_kept[direction] = self._g[direction]
                 self._flat[direction].clear()
+                self._g_loaded[direction] = True
             if direction in per_dir['drag']:
                 self.drag[direction] = clamp(per_dir['drag'][direction], 0.0, 1.0)
             if direction in per_dir['b']:
