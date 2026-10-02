@@ -343,7 +343,13 @@ class AckermannAdaptiveController(Node):
         except Exception as exc:
             self._set_aside('rejected', f'is unreadable ({exc})')
             return
-        if self.core.load_state(data):
+        try:
+            loaded = self.core.load_state(data)
+        except Exception as exc:                      # a profile must never crash the start
+            self.core.reset()
+            self._set_aside('rejected', f'could not be loaded ({exc!r}); starting from the priors')
+            return
+        if loaded:
             r = self.core.turning.min_turning_radius(self.core.model)
             self.get_logger().info(
                 f'restored model from {self.state_file} '

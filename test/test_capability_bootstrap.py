@@ -71,3 +71,11 @@ def test_the_planner_lattice_follows_each_side_with_hysteresis(tmp_path):
     assert (meta['left_turning_radius'],meta['right_turning_radius'])==pytest.approx((.96,1.2))
     assert meta['turning_radius']==pytest.approx(1.2) and meta['grid_resolution']==.05
     assert sent[-1].startswith(str(tmp_path))
+
+
+def test_bootstrap_falls_back_to_the_prior_on_a_profile_that_cannot_load(tmp_path):
+    """n_lat: .inf raised OverflowError out of load_state, and the launch with it."""
+    state=AdaptiveCore().state();state['n_lat']=float('inf')
+    path=tmp_path/'model.yaml';path.write_text(yaml.safe_dump(state))
+    assert '.inf' in path.read_text()
+    assert turning_limits({'state_file':str(path)})['source']=='controller_prior'

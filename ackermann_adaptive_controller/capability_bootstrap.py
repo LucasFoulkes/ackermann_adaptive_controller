@@ -20,7 +20,7 @@ def turning_limits(parameters):
             if restored.load_state(data):
                 core = restored
                 source = 'saved_controller_model'
-        except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError):
+        except Exception:        # any profile that cannot be used: the prior, as the controller does
             pass
     radius = core.turning.min_turning_radius(core.model)
     sides = core.turning.side_radii(core.model)

@@ -88,6 +88,7 @@ def damaged_v5(**throttle):
     lambda: {**trained().state(), 'lateral': [1.3, 1.3, 1.3, 1.3, 0.7, 0.0]},   # trim over half the span
     lambda: {**robot_profile(), 'lateral': [1.7, 0.2, 1.6, 1.6, 0.0, 0.0]},     # one collapsed cell
     lambda: {**robot_profile(), 'n_lat': 'many'},
+    lambda: {**robot_profile(), 'n_lat': float('inf')},           # YAML .inf: raised OverflowError
     lambda: damaged_v5(fwd={'theta': [0.2, float('nan'), 2.0], 'count': 3}),
     lambda: damaged_v5(rev={'theta': [-0.2, 0.1, 2.0], 'count': 3}),
     lambda: damaged_v5(fwd='x'),

@@ -146,3 +146,26 @@ def test_the_bridge_starts_with_the_nav2_parameters(monkeypatch):
         n.destroy_node()
     finally:
         rclpy.shutdown()
+
+
+def test_a_profile_that_raises_on_load_is_moved_aside(tmp_path, monkeypatch):
+    """Whatever load_state does with a profile, the node starts on the priors
+    and the file is moved aside (a raise here was a crash loop at every start,
+    the file never moved: n_lat: .inf raised OverflowError)."""
+    monkeypatch.setenv('ROS_DOMAIN_ID', '175')
+    monkeypatch.setenv('ROS_AUTOMATIC_DISCOVERY_RANGE', 'LOCALHOST')
+    from ackermann_adaptive_controller import core
+    from ackermann_adaptive_controller.node import AckermannAdaptiveController
+
+    def boom(self, d):
+        raise ArithmeticError('a profile nobody thought of')
+    monkeypatch.setattr(core.AdaptiveCore, 'load_state', boom)
+    profile = tmp_path / 'state.yaml'
+    profile.write_text('version: 6\n')
+    rclpy.init(args=['--ros-args', '-p', 'state_file:=' + str(profile)])
+    try:
+        n = AckermannAdaptiveController()
+        assert len(list(tmp_path.glob('state.yaml.rejected-*'))) == 1 and not profile.exists()
+        n.destroy_node()
+    finally:
+        rclpy.shutdown()

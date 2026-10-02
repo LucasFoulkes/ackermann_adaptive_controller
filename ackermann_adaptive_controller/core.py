@@ -1223,7 +1223,7 @@ class AdaptiveCore:
         p = self.policy
         try:
             n_lat = max(int(d.get('n_lat', 0)), 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):     # junk, NaN, infinity
             return False
         spans = d.get('spans') or {}
         if not isinstance(spans, dict):
