@@ -177,7 +177,7 @@ class AdaptiveCore:
         # records its own output.
         self._cmd_hist = deque(maxlen=1024)
         self.external_history = False
-        self._wire_sign, self._wire_on_since = 0.0, None
+        self._wire_sign = 0.0                     # sign of the wire last delivered
         self.qs = 0.0                             # modelled servo state
         self._us_f = None                         # delayed steering, filtered like psidot
         self._usf_hist = deque()                  # (t, _us_f) over the last settling time
@@ -196,11 +196,9 @@ class AdaptiveCore:
         self._iw_cells, self._iw_key = {}, (1.0, 1.0)
         self._kappa_hist = deque()
         self.prev_us = self.prev_ud = 0.0
-        self._cmd_dir = 0.0
         self._neutral_until = float('-inf')
         self._neutral_for = 0.0                   # the direction that pause at neutral comes before
         self._start_since = None                  # wanted at rest since
-        self._saturated = 0.0
         self._overspeed_dir, self.n_overspeed = 0.0, 0
         self.steering_fault = False
 
@@ -286,7 +284,7 @@ class AdaptiveCore:
             return
         self._cmd_hist.append((stamp, steering, throttle))
         if sgn(throttle) != self._wire_sign:
-            self._wire_sign, self._wire_on_since = sgn(throttle), stamp
+            self._wire_sign = sgn(throttle)
 
     def command_at(self, stamp):
         """The (steer, throttle) on the wire at ``stamp``, or None."""
@@ -537,12 +535,6 @@ class AdaptiveCore:
     def move_gate(self):
         """Distance the pushed way that is motion, not odometry jitter (m)."""
         return max(START_MOVE_MIN, 4.0 * max(self.noise_v, self.sigma_v) * self.dt)
-
-    @property
-    def seen_still(self):
-        """|v_seen| under this is rest as far as the odometry can tell."""
-        n = max(self.motion_window / max(self.dt, 1e-3), 1.0)
-        return max(self.still, MOTION_SIGMAS * self.noise_v / math.sqrt(n))
 
     def _breakaway(self, t, v, direction=0.0):
         """The wheels just broke free. If the car was at rest shortly before
@@ -1097,8 +1089,9 @@ class AdaptiveCore:
         if moving and moving != want:
             # Wrong way: to rest, then the pause at neutral. Coast when that
             # gets the car going the other way sooner (learned, Stopping): the
-            # ESC then sits at neutral from the cut and the pause runs while it
-            # coasts; after a brake the pause starts at rest.
+            # wire is then at zero from the cut and the pause runs while it
+            # coasts (on this H-bridge zero is itself a brake: Stopping measures
+            # what it does); after a reverse-wire brake the pause starts at rest.
             brake = not self.stopping.coast_is_quicker(moving, abs(v))
             if brake or self.mode != 'coast':
                 self._neutral_until = self.now + NEUTRAL_DWELL
@@ -1231,13 +1224,9 @@ class AdaptiveCore:
     def _publish(self, us, ud, cmd_v, learning, stalled, dt):
         p = self.policy
         us = self._slew(self.prev_us, clamp(us, -1.0, 1.0), p.max_steer_rate * dt)
-        raw = ud
-        asked = clamp(raw, -1.0, 1.0)
+        asked = clamp(ud, -1.0, 1.0)
         rate = p.max_drive_rate * (2.0 if abs(asked) < abs(self.prev_ud) else 1.0)
         ud = self._slew(self.prev_ud, asked, rate * dt)
-        # Which way the output is being limited (slew or clamp): the speed
-        # loop does not integrate further into it.
-        self._saturated = sgn(raw - ud) if abs(raw - ud) > 1e-9 else 0.0
         # Safety net under everything: well past the request in the requested
         # direction, propulsion comes off at once (a braking wire stays).
         d = sgn(cmd_v) if abs(cmd_v) > self.stall_cmd_min else 0.0

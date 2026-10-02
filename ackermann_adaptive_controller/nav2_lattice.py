@@ -12,9 +12,11 @@ heading backwards, so an arc that curves left in the direction of travel is,
 in reverse, steered right: travel_radii() maps the four measured cells
 (travel direction x steering side) onto the file's two sides.
 
-The four cells also go into the file (lattice_metadata.steering_radii): the
-workspace's nav2_smac_planner fork uses them for its Reeds-Shepp goal
-approach and its smoother's end curves, which otherwise take one radius.
+Of the radii, stock Nav2 (apt) reads only lattice_metadata.turning_radius:
+the wider side, for its Reeds-Shepp goal approach and heuristic. The left and
+right radii and the four cells (steering_radii) go in too, as a record of what
+the file was built for: the bridge reads steering_radii back to know whether
+the planner's file is current.
 """
 import json
 import math
@@ -138,8 +140,10 @@ def generate(steering, resolution):
         version=1.0,
         lattice_metadata=dict(
             motion_model='ackermann',
-            # Nav2 takes one radius for its Reeds-Shepp goal approach and
-            # heuristic: the wider side, which both sides can drive.
+            # Of the radii Nav2 reads only this: one for its Reeds-Shepp goal approach
+            # and heuristic -- the wider side, which both sides can drive. The
+            # rest records what the file was built for (nav2_capability reads
+            # steering_radii back).
             turning_radius=max(left_radius, right_radius),
             left_turning_radius=left_radius, right_turning_radius=right_radius,
             steering_radii={cell: steering[cell] for cell in CELLS_ORDER},

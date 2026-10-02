@@ -73,11 +73,10 @@ SURPRISE_CLIP = 4.0
 SETTLE_RECENT = 20       # observations checked before settling...
 SETTLE_MEAN_Z2 = 2.0     # ...whose squared errors average under this
 
-# -- response delays and acceleration per wire (dynamics.py) -------------------------
+# -- response delays (the steering's: dynamics.py; the throttle's and b: the guess, core.py) --
 # Every candidate delay (0-0.8 s) is scored on a rolling record of driving; the
 # one in use changes only when another explains the record DELAY_CLEARLY better
-# (mean squared error). The acceleration per wire is taken once the record is
-# sure of it and then settled (belief.py).
+# (mean squared error). b moves by one of B_STEPS the same way.
 DELAY_RECORD = 1500      # steering samples (~2.5 min of turning)
 DELAY_MIN_SAMPLES = 300
 DELAY_EVAL_EVERY = 100
@@ -136,7 +135,8 @@ START_MOVE_MIN = 0.015   # m: moving the pushed way this far is a start (more wh
 
 # -- throttle: starts, reversals, safety -----------------------------------------
 LAUNCH_CAP = 0.6         # start ceiling unless launch_effort_limit is set
-NEUTRAL_DWELL = 0.4      # s at zero before a new direction (ESCs arm reverse from neutral);
+NEUTRAL_DWELL = 0.4      # s at zero before a new direction: on the BTS7960 a plug reversal (full
+                         # wire one way to the other with the motor turning) is a current spike;
                          # when coasting to rest the wire is at zero from the cut, so it counts from there
 BRAKE_GAIN = 0.5         # wire per m/s while braking to a reversal (when coasting is not quicker: Stopping)
 BRAKE_MAX = 0.3

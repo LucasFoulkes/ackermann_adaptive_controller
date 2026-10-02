@@ -109,19 +109,24 @@ state is on `/diagnostics` and in the profile.
   unsure of the ground (after a restart) from lower, reaching it over
   `START_APPROACH` -- and searches upward (`START_SEARCH`, at most
   `START_SEARCH_MAX` x that) only if the car has not moved; still stuck
-  under a push raises that start's target past it, never g (the ground is
-  learned while rolling). Motion is the distance moved
-  the pushed way since the push came on (`START_MOVE_MIN` or more where the
-  odometry is noisy), steadier than a differenced speed on grass. The push at
-  which it moved teaches k (one start moves it 10% at most); a start that
-  moved at once lowers it a little.
+  under a push raises that start's target past it. Once it moves past what
+  it pushed without moving, the ground is raised to that push / k (new
+  ground), and taken back if the launch then runs away (it was held, not the
+  ground). Motion is the distance moved the pushed way since the push came on
+  (`START_MOVE_MIN` or more where the odometry is noisy), past the gate on
+  two samples and still going, steadier than a differenced speed on grass;
+  the first sample that shows it caps the start at the believed breakaway.
+  The push at which it moved teaches k (one start moves it 10% at most; on
+  the level only, and on a loaded ground once rolling has measured it); a
+  start that moved at once lowers it a little.
 - Surface capability: the lunge after breakaway and the time to get moving
   are published on `~/capability`.
 - Stopping (`dynamics.py`), per direction: the deceleration from the wire
   being cut (coasting) or turned against the motion (braking) to rest,
   the median of recent stops, settled like the rest. A reversal coasts when
-  that gets the car moving the other way sooner -- the ESC sits at neutral
-  while it coasts, so the neutral pause runs meanwhile; after braking it only
+  that gets the car moving the other way sooner -- the wire is at zero
+  while it coasts, so the neutral pause runs meanwhile (on this H-bridge zero
+  is itself a brake; Stopping measures what it does); after braking it only
   starts at rest -- and brakes otherwise (downhill, slippery). It brakes
   until both are known.
 The actuator time constants (`tau_s`, `tau_d`) are fixed (profile or parameters).
@@ -129,8 +134,9 @@ The actuator time constants (`tau_s`, `tau_d`) are fixed (profile or parameters)
 ## Safety behaviour
 
 Direction changes come to rest (coasting or braking, whichever gets the car
-going the other way sooner), with the wire at neutral for `NEUTRAL_DWELL`
-before the new leg. From rest the throttle waits until the steering has turned.
+going the other way sooner), with the wire at zero for `NEUTRAL_DWELL`
+before the new leg (no plug reversal: on the BTS7960 that is a current spike).
+From rest the throttle waits until the steering has turned.
 "Stalled" (motion wanted, none for `STALL_TIME`) is reported. A start never
 sits on its ceiling: after `STALL_BACKOFF_T` there it lets off for
 `STALL_REST_T` and tries again from below, and after `START_GIVE_UP` such

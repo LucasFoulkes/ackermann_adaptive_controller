@@ -1,4 +1,4 @@
-"""Learned response snapshot, full-lock turning limits and throttle dead band."""
+"""Learned steering snapshot, full-lock turning limits, and median windows."""
 import statistics
 from collections import deque
 from dataclasses import dataclass
@@ -20,16 +20,6 @@ class Model:
     a1: float = 0.0         # curvature at zero steering (trim)
     a2: float = 0.0         # understeer: gain change per (m/s)^2
     n_lat: int = 0
-
-    @property
-    def a0(self):
-        """Mean forward steering gain, for reporting."""
-        return 0.5 * (self.a0l + self.a0r)
-
-    def a0_cell(self, qs, v):
-        if v >= 0.0:
-            return self.a0l if qs >= 0.0 else self.a0r
-        return self.a0l_rev if qs >= 0.0 else self.a0r_rev
 
 
 class _Window:

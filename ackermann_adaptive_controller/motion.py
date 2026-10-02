@@ -13,8 +13,6 @@ class TwistEstimator:
         self.t = None
         self.x = self.y = self.z = self.psi = 0.0
         self.fwd = (1.0, 0.0, 0.0)
-        self.v = 0.0
-        self.psidot = 0.0
 
     def update(self, t, x, y, psi, z=0.0, fwd=None):
         """Returns (dt, v, psidot_raw) or None when no step can be formed.
@@ -41,7 +39,6 @@ class TwistEstimator:
         self.t, self.x, self.y, self.z, self.psi, self.fwd = t, x, y, z, psi, fwd
         if not finite(v, psidot):
             return None
-        self.v, self.psidot = v, psidot
         return dt, v, psidot
 
 

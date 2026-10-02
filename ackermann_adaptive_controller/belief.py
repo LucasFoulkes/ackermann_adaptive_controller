@@ -22,7 +22,6 @@ class Belief:
         self.cusum = 0.0
         self.recent = deque(maxlen=SETTLE_RECENT)
         self.reopened = 0
-        self.last_z = 0.0
 
     @property
     def settled(self):
@@ -33,7 +32,6 @@ class Belief:
         'settled' or 'reopened' when the state changes, else None."""
         if not finite(z):
             return None
-        self.last_z = z
         z2 = min(z * z, SURPRISE_CLIP ** 2)
         if self.settled:
             self.cusum = max(0.0, self.cusum + z2 - SURPRISE_K)
@@ -52,11 +50,6 @@ class Belief:
         self.state, self.cusum = LEARNING, 0.0
         self.recent.clear()
         self.reopened += 1
-
-    def describe(self):
-        if self.settled:
-            return f'settled (surprise {self.cusum:.0f}/{SURPRISE_H:.0f})'
-        return f'learning ({len(self.recent)}/{SETTLE_RECENT} checked)'
 
     def state_dict(self):
         return {'state': self.state, 'cusum': self.cusum, 'reopened': self.reopened}

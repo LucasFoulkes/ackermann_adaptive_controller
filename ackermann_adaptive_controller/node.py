@@ -308,7 +308,8 @@ class AckermannAdaptiveController(Node):
         self.pub_drive.publish(Float32(data=float(self.out_drive)))
 
     def _zero_burst(self):
-        """Explicit zero rather than waiting for the Pico's 0.25 s deadman."""
+        """Explicit zero rather than waiting for the driver's 0.25 s input timeout
+        (and behind it the Pico's 0.5 s deadman)."""
         self.pub_steer.publish(Float32(data=0.0))
         self.pub_drive.publish(Float32(data=0.0))
 

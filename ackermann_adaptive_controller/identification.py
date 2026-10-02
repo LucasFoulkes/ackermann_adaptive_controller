@@ -11,10 +11,10 @@ class RLS:
     ``p_max``; ``bounds[i] = (lo, hi)`` projects a parameter back in range and
     moves the excess onto the first ``absorber`` with a nonzero regressor, so
     the prediction for that sample is unchanged (only a split the data could
-    not pin down moves); ``valid_theta`` rejects a whole update.
+    not pin down moves).
     """
 
-    def __init__(self, theta0, p0, p_max, bounds=None, absorber=(), valid_theta=None):
+    def __init__(self, theta0, p0, p_max, bounds=None, absorber=()):
         self.n = len(theta0)
         self.theta = list(theta0)
         self.p_max = p_max
@@ -22,7 +22,6 @@ class RLS:
         self.count = 0
         self.bounds = list(bounds) if bounds else [None] * self.n
         self.absorber = tuple(absorber) if isinstance(absorber, (tuple, list)) else (absorber,)
-        self.valid_theta = valid_theta
 
     def predict(self, phi):
         return sum(t * p for t, p in zip(self.theta, phi))
@@ -78,7 +77,7 @@ class RLS:
             return False
         gain = [p / denom for p in pphi]
         theta = self.project([t + g * err for t, g in zip(self.theta, gain)], phi)
-        if not finite(*theta) or (self.valid_theta and not self.valid_theta(theta)):
+        if not finite(*theta):
             return False
         self.theta = theta
         for i in range(n):

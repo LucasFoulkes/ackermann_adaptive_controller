@@ -1,11 +1,10 @@
-"""How late the car answers its commands, and how hard it accelerates.
+"""How late the steering answers its commands, and how the car comes to rest.
 
-Learned from normal driving on a rolling record. Every candidate delay is
-scored on the same record; the delay in use changes only when another one
-explains the record clearly better (DELAY_CLEARLY). The acceleration per
-wire is taken once the record is sure of it, then settled (belief.py): new
-windows only check it, and a run of misses restarts the record from fresh
-windows -- a number that makes sense stays put until the car stops matching it.
+The steering delay is learned from normal driving on a rolling record: every
+candidate delay is scored on the same record, and the delay in use changes
+only when another one explains the record clearly better (DELAY_CLEARLY).
+Stops are medians of recent ones, settled (belief.py) like the rest. (The
+throttle delay and the acceleration per wire are the guess's: core.py.)
 """
 import math
 from collections import deque
