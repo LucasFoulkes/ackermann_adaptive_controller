@@ -89,7 +89,7 @@ def test_delivery_is_validated_and_a_disconnect_is_zero_on_the_wire():
     assert core.command_at(9.9) is None and core.command_at(10.05)==(.2,.3)
 
 
-def test_clock_reset_is_latched_until_explicit_reset():
+def test_a_clock_that_went_back_is_refused_at_first():
     h=OdomHealth(.5,'odom','base_link')
     assert h.accept(odom(10.),10.)
     assert not h.accept(odom(5.),5.)
@@ -142,3 +142,37 @@ def test_model_save_is_atomic_and_round_trips(tmp_path):
     write_atomic(str(path), {'version': 4, 'x': [2.0]})
     assert yaml.safe_load(path.read_text()) == {'version': 4, 'x': [2.0]}
     assert [p.name for p in path.parent.iterdir()] == ['model.yaml']
+
+
+def test_a_clock_that_went_back_is_trusted_again_once_it_runs_forward():
+    """A bag looping or a time sync stepping the clock back latched the fault until someone
+    called ~/reset (which also set the profile aside). Refused while the clock has not run
+    forward for CLOCK_RECOVER_T; then accepted, and the node is told to restart its time base."""
+    from ackermann_adaptive_controller.input_health import CLOCK_RECOVER_T
+    h=OdomHealth(.5,'odom','base_link')
+    assert h.accept(odom(10.),10.)
+    assert not h.accept(odom(5.),5.)
+    assert not h.accept(odom(5.1),5.1) and h.clock_fault
+    assert not h.accept(odom(5.+CLOCK_RECOVER_T-.1),5.+CLOCK_RECOVER_T-.1)
+    assert h.accept(odom(5.+CLOCK_RECOVER_T+.1),5.+CLOCK_RECOVER_T+.1)
+    assert not h.clock_fault and h.restarted
+
+
+def test_after_the_clock_went_back_the_learner_runs_on_the_new_time_and_keeps_what_it_learned():
+    from ackermann_adaptive_controller.node import AckermannAdaptiveController
+    from plant import RobotPlant, settle_sense
+    from test_throttle import stop_go
+    core,plant=AdaptiveCore(),RobotPlant()
+    t=settle_sense(core,plant)
+    stop_go(core,plant,t,(0.3,))
+    learned=core.state()
+    n=NS(core=core,delivery=Delivery(),get_logger=lambda:NS(warn=lambda *_:None),
+         _load_state=lambda:None)
+    n.delivery.stamp=1e9                                      # on the old time base
+    AckermannAdaptiveController._restart_clock(n)
+    assert n.delivery.stamp is None
+    assert core.state()==learned
+    out=None
+    for i in range(40):                                       # time starts again from 1 s
+        out=core.step(1.+.1*i,0.,0.,0.,0.,0.)
+    assert core.phase=='RUN' and core.twist.t==pytest.approx(4.9)

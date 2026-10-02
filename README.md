@@ -136,7 +136,10 @@ sits on its ceiling: after `STALL_BACKOFF_T` there it lets off for
 `STALL_REST_T` and tries again from below, and after `START_GIVE_UP` such
 starts the same way (lifted, wedged, no drive) it gives up -- mode `stuck`, no
 propulsion, a warning -- until asked to stop or to go the other way. An
-odometry gap stops output, and a start it interrupted begins again from below. Measured speed over `OVERSPEED_RATIO` x the request +
+odometry gap stops output, and a start it interrupted begins again from below.
+A ROS clock that goes back stops output until it has run forward for
+`CLOCK_RECOVER_T` (`input_health.py`); the learner then restarts on the new
+time, keeping what it learned. Measured speed over `OVERSPEED_RATIO` x the request +
 `OVERSPEED_MARGIN_FRAC` x `v_op` in the requested direction takes propulsion
 off (a braking wire stays) until it is back under, whatever the model says;
 trips are counted in `/diagnostics` (`overspeed_trips`) and flagged in

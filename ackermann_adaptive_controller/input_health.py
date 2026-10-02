@@ -2,6 +2,10 @@
 import math
 import time
 
+# s the ROS clock must run forward again after it went back before odometry is accepted again
+# (the node then restarts the learner's time base: node._restart_clock).
+CLOCK_RECOVER_T = 2.0
+
 
 class OdomHealth:
     def __init__(self, max_age, odom_frame, base_frame):
@@ -12,10 +16,10 @@ class OdomHealth:
         self.stamp = self.arrival = self.last_clock = None
         self.reason = 'waiting for odometry'
         self.clock_fault = False
+        self._clock_ok_since = None
+        self.restarted = False     # set when a clock fault cleared; the node takes it
 
     def accept(self, msg, now):
-        if self.clock_fault:
-            return False
         stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         pose = msg.pose.pose
         q = pose.orientation
@@ -26,10 +30,18 @@ class OdomHealth:
         if self.last_clock is not None and now < self.last_clock:
             self.stamp = self.arrival = None
             self.last_clock = now
-            self.clock_fault = True
-            self.reason = 'clock reset; reset controller before resuming'
+            self.clock_fault, self._clock_ok_since = True, None
+            self.reason = 'clock went back; waiting for it to run forward'
             return False
         self.last_clock = now
+        if self.clock_fault:
+            # Refused (output zero) until the clock has run forward for a while: a clock
+            # that went back once (a bag looping, a time sync stepping it) is not a broken one.
+            if self._clock_ok_since is None:
+                self._clock_ok_since = now
+            if now - self._clock_ok_since < CLOCK_RECOVER_T:
+                return False
+            self.clock_fault, self._clock_ok_since, self.restarted = False, None, True
         if not 0 <= now-stamp <= self.max_age:
             self.reason = 'odometry acquisition stale or future'
             return False

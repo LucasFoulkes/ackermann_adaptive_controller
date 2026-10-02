@@ -99,7 +99,7 @@ def test_capability_is_published_latched_and_on_change(node):
 
 def test_a_profile_is_never_overwritten_unread(tmp_path, monkeypatch):
     """One that does not load is moved aside before the first save; at a
-    reset (also the way out of a clock fault) the learned one is too."""
+    reset the learned one is too."""
     monkeypatch.setenv('ROS_DOMAIN_ID', '175')
     monkeypatch.setenv('ROS_AUTOMATIC_DISCOVERY_RANGE', 'LOCALHOST')
     from std_srvs.srv import Trigger

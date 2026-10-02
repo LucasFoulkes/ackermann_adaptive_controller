@@ -196,6 +196,9 @@ class AckermannAdaptiveController(Node):
             self.core.pause_learning(now)
             self.out_steer = self.out_drive = 0.0
             return
+        if self.health.restarted:
+            self.health.restarted = False
+            self._restart_clock()
         t = _stamp(msg)
         pose = msg.pose.pose
         psi = yaw_from_quat(pose.orientation)
@@ -335,6 +338,19 @@ class AckermannAdaptiveController(Node):
         resp.message = 'learner reset; mode PASSIVE'
         self.get_logger().info(resp.message)
         return resp
+
+    def _restart_clock(self):
+        """The ROS clock went back and has run forward again (input_health): every stamp
+        the learner and the delivery check hold is on the old time base. Start them again
+        as after a restart -- what was learned is kept (the live model if it would be saved,
+        else the profile on disk)."""
+        self.get_logger().warn('the clock went back and runs forward again: restarting the learner '
+                               'on the new time (what it learned is kept)')
+        saved = self.core.state() if self.core.plausible() else None
+        self.core.reset()
+        if saved is None or not self.core.load_state(saved):
+            self._load_state()
+        self.delivery = Delivery()
 
     # -- persistence -------------------------------------------------------
 
