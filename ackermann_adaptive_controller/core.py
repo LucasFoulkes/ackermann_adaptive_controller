@@ -125,6 +125,7 @@ class AdaptiveCore:
         self._b_new = {1.0: 0, -1.0: 0}
         self._pose = self._rest_pose = None       # (x, y, psi) now; where the car stood before the push
         self._disp = deque(maxlen=64)             # (t, distance moved the pushed way) during a start
+        self._motion_hint = False                 # this sample is the first that shows the start moving
         self._start_begin = None                  # the push the current start began at
         self._stuck_push = 0.0                    # the most it has pushed without moving
         self._at_cap_since = None                 # this start has pushed its ceiling since
@@ -439,6 +440,7 @@ class AdaptiveCore:
                 if abs(self.grade) < SLOPE_SKIP:   # a hill is not the surface
                     self.lunge.add(self._lunge_peak)
                 self._lunge_until = None
+        self._motion_hint = False
         if not self.rolling:
             # Moving is seen in the distance moved since the push came on --
             # position is far steadier than a differenced speed, above all on
@@ -452,10 +454,19 @@ class AdaptiveCore:
                 x0, y0, psi0 = self._rest_pose
                 x, y, _ = self._pose
                 moved = sgn(wire) * ((x - x0) * math.cos(psi0) + (y - y0) * math.sin(psi0))
+                before = self._disp[-1][1] if self._disp else 0.0
                 self._disp.append((t, moved))
-                if moved > self.move_gate and len(self._disp) >= 2 and self._disp[-2][1] > 0.5 * self.move_gate:
-                    self._breakaway(t, v, sgn(wire))
-                    return
+                # Past the gate twice, and still going the pushed way: a camera pose that
+                # jumps ~3 cm and stays there (the odometry re-localising) passes the gate
+                # twice too, but stands still -- read as a breakaway, the start stopped
+                # pushing, and k and the ground learned from it.
+                going = moved - before > 0.5 * self.move_gate
+                if moved > self.move_gate and going:
+                    if before > 0.5 * self.move_gate:
+                        self._breakaway(t, v, sgn(wire))
+                        return
+                    self._motion_hint = True            # the first sign: _control stops searching
+
             driven = abs(cmd_v) > self.stall_cmd_min or (self._cmd_hist and self._cmd_hist[-1][2] != 0.0)
             self._roll_run = self._roll_run + 1 if abs(self.v_seen) > 0.6 * self.gate_d and driven else 0
             if self._roll_run >= 2:
@@ -1076,6 +1087,12 @@ class AdaptiveCore:
             # The search goes at most START_SEARCH_MAX x the believed
             # breakaway; this start's need rises while it stays stuck.
             u = min(cap, START_SEARCH_MAX * target, push + START_SEARCH * stuck)
+            if self._motion_hint:
+                # The odometry shows the car moving the pushed way (confirmed on the next
+                # sample): from now on it needs what keeps it going, not what freed it. A
+                # held car that gives under a search push is already fast when it is first
+                # seen, and the search went on rising until the confirmation.
+                u = min(u, max(p.launch_floor, (1.0 + START_MARGIN) * self._k[want] * g))
             # Never sit on the ceiling: a car that does not move under it is
             # held (a wall, a hole) or has no drive, and when it gives it
             # leaves at full push. Let off and try again from below.

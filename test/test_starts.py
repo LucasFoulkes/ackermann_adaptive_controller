@@ -99,7 +99,9 @@ def test_a_start_never_sits_on_the_ceiling():
 
 def test_when_a_held_car_gives_it_does_not_leave_at_full_push():
     """Held for a while, then free (the 2026-09-29 stalls): the start after the
-    let-off comes from below, so the car leaves at its own breakaway."""
+    let-off comes from below, so the car leaves at its own breakaway. (Held 5 s, the
+    release falls in the let-off; for a release anywhere in the search see
+    test_a_held_car_that_gives_is_not_pushed_on_once_it_is_seen_moving.)"""
     core, plant, t = learned_on_the_floor(Policy(launch_effort_limit=1.0))
     static = plant.static
     plant.static = 100.0
@@ -210,3 +212,35 @@ def test_a_car_that_never_moves_gives_up_until_asked_anew():
     t, _, outs = trace(core, plant, (0.0, 0.0), 1.0, t)
     t, _, outs = trace(core, plant, (0.4, 0.0), 3.0, t)        # stopped, then asked again: it tries
     assert max(o.drive for o in outs) > 0.1
+
+
+def test_a_held_car_that_gives_is_not_pushed_on_once_it_is_seen_moving():
+    """Held, then free, at every point of the search: the release (the reviewer's sweep) falls in
+    the ramp, at the ceiling or in the let-off. The car is strong (9.1 m/s^2 per wire, the robot):
+    released under a push near the ceiling it is at ~1.45 m/s before the odometry can show it moved
+    at all (0.09 s late, then a sample), and no controller can take that back. What it can do is
+    stop pushing once it sees: before, the search went on rising until a second sample confirmed
+    the motion (0.39 -> 0.54, 1.00 held), and the car gained up to 0.98 m/s more after it was first
+    seen (2.23 m/s peak, a 0.4 request). Now the push comes down at the first sign of motion: at
+    most 0.5 m/s more, what the slew-limited let-off leaves in flight for one sample."""
+    import copy
+    core0, plant0, t0 = learned_on_the_floor(Policy(launch_effort_limit=1.0), b0=9.1)
+    report = []
+    for hold in [0.5 + 0.3 * i for i in range(14)]:       # 0.5 .. 4.4 s: ramp, ceiling, let-off
+        core, plant, t = copy.deepcopy((core0, plant0, t0))
+        static, plant.static = plant.static, 100.0
+        t, _, outs = trace(core, plant, (0.4, 0.0), hold, t)
+        plant.static = static
+        seen, wire_before, wire_seen, peak = None, outs[-1].drive, None, 0.0
+        for _ in range(30):
+            v_before = plant.v
+            out, t = drive(core, plant, lambda s: (0.4, 0.0), 0.1, t0=t)
+            if seen is None and (core.rolling or (core._disp and core._disp[-1][1] > core.move_gate)):
+                seen, wire_seen = v_before, out.drive
+            if seen is None:
+                wire_before = out.drive
+            peak = max(peak, plant.v)
+        report.append((round(hold, 1), round(wire_before, 2), round(wire_seen, 2), round(seen, 2), round(peak, 2)))
+    for hold, before, at_seen, seen, peak in report:
+        assert at_seen <= before + 1e-6, report             # seen moving: the push does not go on rising
+        assert peak <= max(0.4 * 1.5 + 0.1, seen + 0.5), report

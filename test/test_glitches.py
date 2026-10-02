@@ -90,3 +90,29 @@ def test_a_start_is_not_restarted_by_steering_jitter():
         return 0.15, w[-1]
     t, v, _ = run(core, plant, jitter, 10.0, t)
     assert max(abs(s) for s in v) > 0.05, 'never started'
+
+
+def test_a_camera_jump_during_a_start_is_not_a_breakaway():
+    """The odometry re-localises during a start and the pose jumps 3 cm the pushed way and stays:
+    it passed the motion gate twice, so the start took it for the car breaking free -- it stopped
+    pushing, k dropped 3% and the ground rose 0.17 -> 0.20 on a car that never moved. Moving
+    means still going the pushed way."""
+    core, plant, t = learned_on_the_floor()
+    plant.odom_latency, plant.stamped = 0.03, True
+    plant.static = 100.0                                   # held: any motion is the camera's
+    t, _, _ = run(core, plant, lambda i: (0.0, 0.0), 1.0, t)
+    learned = (dict(core._k), dict(core._g))
+    rolled, drives = [], []
+
+    def jump(i, pose):
+        x, y, z, psi, fwd = pose
+        if i >= 4:
+            x, y = x + 0.03 * math.cos(psi), y + 0.03 * math.sin(psi)
+        return x, y, z, psi, fwd
+    for i in range(45):
+        t, _, _ = run(core, plant, lambda j: (0.4, 0.0), DT, t, glitch=lambda j, p, i=i: jump(i, p))
+        rolled.append(core.rolling)
+        drives.append(core._cmd_hist[-1][2])
+    assert not any(rolled)
+    assert (dict(core._k), dict(core._g)) == learned
+    assert drives[-1] > drives[5] + 0.1                    # the start kept searching
