@@ -141,6 +141,8 @@ LAUNCH_GUARD_T = 2.5        # fraction takes propulsion off, for this long (s) a
                             # for as long, the wire never goes past the push that broke the car free
 STALL_BACKOFF_T = 1.5    # s at the start ceiling without moving: let off...
 STALL_REST_T = 1.0       # ...for this long, then try again from below (never hold full wire)
+START_GIVE_UP = 3        # starts in a row let off that way: lifted, wedged or no drive -- no
+                         # propulsion until asked to stop or to go the other way
 OVERSPEED_RATIO = 1.5    # measured speed over this x request (plus the margin)
 OVERSPEED_MARGIN_FRAC = 0.3   # x v_op: takes propulsion off until back under. A net for
                               # runaways; any tighter it cuts every approach of an unlearned

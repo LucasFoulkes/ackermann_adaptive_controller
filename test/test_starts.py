@@ -186,3 +186,27 @@ def test_a_start_interrupted_by_an_odometry_gap_begins_again_from_below():
         t += 0.1
     t, _, outs = trace(core, plant, (0.4, 0.0), 0.6, t)       # as long as before it
     assert max(o.drive for o in outs) <= before + 0.02, [round(o.drive, 2) for o in outs]
+
+
+def test_a_car_that_never_moves_gives_up_until_asked_anew():
+    """Lifted or wedged, the start repeated ramp, ceiling, let-off forever
+    while the request stayed. After a few such starts it holds propulsion
+    off and says stalled -- until the request changes: a stop, or the other
+    way, and then it tries again."""
+    from ackermann_adaptive_controller.policy import START_GIVE_UP
+    core, plant = AdaptiveCore(Policy(launch_effort_limit=1.0)), RobotPlant()
+    plant.static = 100.0
+    t = settle_sense(core, plant)
+    t, _, outs = trace(core, plant, (0.4, 0.0), 40.0, t)
+    drives = [o.drive for o in outs]
+    ceilings = sum(1 for a, b in zip(drives, drives[1:]) if a > 0.99 and b < 0.99)
+    assert ceilings == START_GIVE_UP, ceilings
+    assert max(drives[-100:]) == 0.0 and all(o.stalled for o in outs[-100:])
+    assert core.mode == 'stuck' and any('giving up' in what for _, what in core.events)
+    t, _, outs = trace(core, plant, (0.4, 0.0), 5.0, t)        # the same request: still nothing
+    assert max(o.drive for o in outs) == 0.0
+    t, _, outs = trace(core, plant, (-0.4, 0.0), 3.0, t)       # the other way: it tries
+    assert min(o.drive for o in outs) < -0.1
+    t, _, outs = trace(core, plant, (0.0, 0.0), 1.0, t)
+    t, _, outs = trace(core, plant, (0.4, 0.0), 3.0, t)        # stopped, then asked again: it tries
+    assert max(o.drive for o in outs) > 0.1

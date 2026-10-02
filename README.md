@@ -131,8 +131,12 @@ The actuator time constants (`tau_s`, `tau_d`) are fixed (profile or parameters)
 Direction changes come to rest (coasting or braking, whichever gets the car
 going the other way sooner), with the wire at neutral for `NEUTRAL_DWELL`
 before the new leg. From rest the throttle waits until the steering has turned.
-"Stalled" (motion wanted, none for `STALL_TIME`) is reported. An odometry gap
-stops output. Measured speed over `OVERSPEED_RATIO` x the request +
+"Stalled" (motion wanted, none for `STALL_TIME`) is reported. A start never
+sits on its ceiling: after `STALL_BACKOFF_T` there it lets off for
+`STALL_REST_T` and tries again from below, and after `START_GIVE_UP` such
+starts the same way (lifted, wedged, no drive) it gives up -- mode `stuck`, no
+propulsion, a warning -- until asked to stop or to go the other way. An
+odometry gap stops output, and a start it interrupted begins again from below. Measured speed over `OVERSPEED_RATIO` x the request +
 `OVERSPEED_MARGIN_FRAC` x `v_op` in the requested direction takes propulsion
 off (a braking wire stays) until it is back under, whatever the model says;
 trips are counted in `/diagnostics` (`overspeed_trips`) and flagged in

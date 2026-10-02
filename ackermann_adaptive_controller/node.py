@@ -100,6 +100,7 @@ class AckermannAdaptiveController(Node):
             raise ValueError('motion limits must be positive and finite')
         self._warned_implausible = False
         self._warned_fault = False
+        self._warned_stuck = False
         self._save_blocked = False
         self.delivery = Delivery()
         self.base_frame = str(g['base_frame'])
@@ -235,6 +236,12 @@ class AckermannAdaptiveController(Node):
         elif not fault and self._warned_fault:
             self.get_logger().info('steering gain recovered')
             self._warned_fault = False
+        stuck = self.core.start_abandoned
+        if stuck and not self._warned_stuck:
+            self.get_logger().warn(
+                f"no motion {'forward' if stuck > 0 else 'in reverse'} at the start ceiling, start after "
+                'start: lifted, wedged or no drive? No propulsion until asked to stop or go the other way.')
+        self._warned_stuck = bool(stuck)
 
     # -- outputs -----------------------------------------------------------
 
@@ -413,6 +420,9 @@ class AckermannAdaptiveController(Node):
         elif self.core.phase != RUN:
             status.level = DiagnosticStatus.WARN
             status.message = f'phase {self.core.phase}'
+        elif self.core.start_abandoned:
+            status.level = DiagnosticStatus.WARN
+            status.message = 'ACTIVE (stuck: gave up starting; asked to stop or go the other way, it tries again)'
         else:
             status.level = DiagnosticStatus.OK
             status.message = f'ACTIVE ({self.core.mode})'

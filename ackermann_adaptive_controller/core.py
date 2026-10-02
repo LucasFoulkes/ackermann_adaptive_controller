@@ -42,7 +42,7 @@ from .response import Model, TurningLimit, _Window
 SENSE = 'SENSE'
 RUN = 'RUN'
 STATE_VERSION = 6
-MODES = ('stop', 'start', 'drive', 'brake', 'neutral', 'steer_wait', 'coast')
+MODES = ('stop', 'start', 'drive', 'brake', 'neutral', 'steer_wait', 'coast', 'stuck')
 
 
 def _unseeded(cells, seed, prior):
@@ -129,6 +129,9 @@ class AdaptiveCore:
         self._stuck_push = 0.0                    # the most it has pushed without moving
         self._at_cap_since = None                 # this start has pushed its ceiling since
         self._start_rest_until = float('-inf')    # a start stuck at its ceiling lets off until then
+        self._failed_starts = 0                   # starts in a row let off at the ceiling, this way:
+        self._failed_dir = 0.0
+        self.start_abandoned = 0.0                # the way it gave up starting (until asked anew), or 0
         self._launch_push = 0.0                   # |wire| that broke the last start free: its launch's ceiling
         self._break_ground = None                 # (direction, ground before) when that start raised the ground
         self._launch_taught = False               # its overshoot has taught the model already
@@ -531,6 +534,7 @@ class AdaptiveCore:
         if self._start_since is not None and now > self._start_since and abs(self.grade) < SLOPE_SKIP:
             self.launch_time.add(now - self._start_since)
         self._start_since = None
+        self._failed_starts = 0
         self._roll_since = self._dir_since = now
         self._roll_dir = d = direction or sgn(self.v_seen) or 1.0
         self._still_since = None
@@ -999,13 +1003,15 @@ class AdaptiveCore:
         p = self.policy
         v = self.v_fb
         if cmd_v == 0.0 and cmd_w == 0.0:
-            self.mode, self._start_since = 'stop', None
+            self._stop_mode()
             return 0.0, 0.0
         want = sgn(cmd_v) if abs(cmd_v) > self.stall_cmd_min else 0.0
         us = self._steer(v, cmd_v, cmd_w, dt)
         if not want:
-            self.mode, self._start_since = 'stop', None
+            self._stop_mode()
             return us, 0.0
+        if want != self._failed_dir:              # asked the other way: a new attempt
+            self._failed_starts, self._failed_dir, self.start_abandoned = 0, want, 0.0
         moving = self._roll_dir if self.rolling else 0.0
         if moving and moving != want:
             # Wrong way: to rest, then the pause at neutral. Coast when that
@@ -1028,6 +1034,11 @@ class AdaptiveCore:
             # From rest: wheels on their arc first, then push the breakaway the
             # guess believes in (lower while unsure of the ground), and raise
             # it only if the car has not moved one delay after it arrived.
+            if self.start_abandoned:
+                # Gave up (START_GIVE_UP starts let off at the ceiling): lifted, wedged
+                # or no drive. No propulsion until asked anew -- to stop, or the other way.
+                self.mode, self._start_since = 'stuck', None
+                return us, 0.0
             if abs(us - self.qs) > self.steer_wait_tol:
                 self.mode, self._start_since = 'steer_wait', None
                 return us, 0.0
@@ -1075,8 +1086,14 @@ class AdaptiveCore:
             elif self.now - self._at_cap_since > STALL_BACKOFF_T:
                 self._start_rest_until = self.now + STALL_REST_T
                 self._start_since = self._at_cap_since = None
-                self.events.append(('start', f'no motion at the ceiling {cap:.2f} for {STALL_BACKOFF_T:.1f} s: '
-                                             f'letting off, trying again from below'))
+                self._failed_starts += 1
+                if self._failed_starts >= START_GIVE_UP:
+                    self.start_abandoned = want
+                    self.events.append(('start', f'no motion at the ceiling {cap:.2f} in {self._failed_starts} '
+                                                 f'starts: giving up until asked to stop or go the other way'))
+                else:
+                    self.events.append(('start', f'no motion at the ceiling {cap:.2f} for {STALL_BACKOFF_T:.1f} s: '
+                                                 f'letting off, trying again from below'))
                 return us, 0.0
             return us, want * u
         # Rolling the asked way: hold this speed on this ground, and close the
@@ -1106,12 +1123,17 @@ class AdaptiveCore:
             u = min(u, self._launch_push)
         return us, want * clamp(u, 0.0, 1.0)
 
+    def _stop_mode(self):
+        """Not asked to move: no start, and a given-up start may be tried again."""
+        self.mode, self._start_since = 'stop', None
+        self._failed_starts, self.start_abandoned = 0, 0.0
+
     def _stall_check(self, cmd_v, t):
         """Reported only: motion wanted, none seen for STALL_TIME (or letting
-        off after a start stuck at its ceiling)."""
+        off after a start stuck at its ceiling, or given up)."""
         if abs(cmd_v) <= self.stall_cmd_min or self.rolling:
             return False
-        if self.now < self._start_rest_until:
+        if self.now < self._start_rest_until or self.start_abandoned:
             return True
         if self._start_since is None:
             return False
