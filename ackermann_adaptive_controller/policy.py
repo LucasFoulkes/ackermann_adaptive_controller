@@ -130,6 +130,7 @@ GROUND_PRIOR = 0.2       # wire: the ground before anything is known
 # What the profile keeps is the ground on the flat, not the live one (hills, obstacles, stops):
 FLAT_SETTLE_T = 3.0      # s with no grade over SLOPE_SKIP before pushed rolling is the surface...
 EVIDENCE_HOLD_T = 1.5    # s a sample of it is held back: dropped if the car then comes to rest
+STALL_LOOKBACK_T = 4.0   # s: a car that comes to rest under a push gets back the least ground of this long
                          # under the push (an obstacle, a stall)
 FLAT_EVERY = 0.25        # s between the samples kept...
 FLAT_RECORD = 120        # ...the last this many (30 s of such driving): their median is kept
@@ -145,9 +146,12 @@ BRAKE_GAIN = 0.5         # wire per m/s while braking to a reversal (when coasti
 BRAKE_MAX = 0.3
 STALL_CMD_FRAC = 0.15    # |cmd| above this x v_op means "motion wanted"
 STALL_TIME = 0.6         # s wanted-but-not-moving before "stalled" (reported)
-PREDICTED_OVERSHOOT = 0.1   # just after breakaway, predicted speed past the request by this
-LAUNCH_GUARD_T = 2.5        # fraction takes propulsion off, for this long (s) after rolling began;
-                            # for as long, the wire never goes past the push that broke the car free
+PREDICTED_OVERSHOOT = 0.1   # just after breakaway, predicted speed past the request by this fraction
+PREDICTED_OVERSHOOT_OFF = 0.5   # ...begins to ease propulsion off, all of it off by this one
+EASE_MAX_LAG = 0.15         # (eased only with a throttle delay learned this short, s,
+EASE_AFTER_LAG_T = 10.0     # and unchanged for this long, s; else cut at the first)
+LAUNCH_GUARD_T = 2.5        # for this long (s) after rolling began; for as long, the wire never goes past the
+                            # push that broke the car free
 OVERSPEED_RATIO = 1.5    # measured speed over this x request (plus the margin)
 OVERSPEED_MARGIN_FRAC = 0.3   # x v_op: takes propulsion off until back under. A net for
                               # runaways; any tighter it cuts every approach of an unlearned

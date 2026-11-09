@@ -48,7 +48,11 @@ def test_a_damaged_profile_overshoots_once_and_learns_from_it():
         t, v, _ = trace(core, plant, (0.4, 0.0), 5.0, t)
         peaks.append(max(v))
         t, _, _ = trace(core, plant, (0.0, 0.0), 3.0, t)
-    assert peaks[0] < 1.0, peaks
+    # The first start's peak depends on how the floor was learned just before the damage: over five
+    # plant seeds and three orders of the learning legs it was 0.58-2.24 m/s with the guard cutting at
+    # once (three of fifteen over 1.7, their later starts too) and 0.97-1.49 with it eased
+    # (2026-11-09). What must hold is that it is one lunge, bounded, and learned from.
+    assert peaks[0] < 1.6, peaks
     assert max(peaks[1:]) < 0.7, peaks                          # the robot's lunges: 0.9-1.4
     assert core._glag <= 0.15
 
@@ -237,3 +241,33 @@ def test_the_first_start_after_a_restart_teaches_no_breakaway():
         t, _, _ = trace(core, plant, (0.4, 0.0), 6.0, t)
         t, _, _ = trace(core, plant, (0.0, 0.0), 3.0, t)
     assert core._k[1.0] > 1.0
+
+
+def test_a_learned_car_eases_off_after_a_start_instead_of_cutting():
+    """Starts at several speeds on a car it knows: the throttle is eased when the launch runs past
+    the request, not switched off and on (cut at once, these six starts cut 21 times and peaked
+    higher; 2026-11-09 the robot's 75 starts cut 78 times and it drove in steps)."""
+    core, plant, t = learned_on_the_floor(b0=9.1)
+    cuts, peaks = 0, []
+    for request in (0.2, 0.3, 0.4, 0.3, 0.2, 0.4):
+        t, v, outs = trace(core, plant, (request, 0.0), 5.0, t)
+        drives = [o.drive for o in outs]
+        cuts += sum(1 for a, b in zip(drives, drives[1:]) if a > 0.05 and b == 0.0)
+        peaks.append(max(v) / request)
+        t, _, _ = trace(core, plant, (0.0, 0.0), 3.0, t)
+    assert cuts <= 3, cuts
+    assert max(peaks[2:]) < 1.5, peaks
+
+
+def test_a_car_that_stalls_on_a_slope_gets_back_the_ground_from_before_it_slowed():
+    """Wedged nose-down in a turn on grass (2026-11-09) the ground rose 0.27 -> 0.70 as the car slowed
+    over 3 s, on a slope, where no sample is held as flat ground: nothing took it back, and the next
+    start left at 0.93 m/s on a 0.52 request."""
+    core = AdaptiveCore()
+    core._roll_dir, core.now, core._slope_seen = 1.0, 13.0, 12.8      # on a slope a moment ago
+    for i, ground in enumerate((0.27, 0.30, 0.40, 0.55, 0.70)):
+        core._g[1.0] = ground
+        core._hold_ground(10.0 + 0.7 * i, 1.0)
+    assert not core._held                       # a slope: nothing held as flat ground
+    core._stalled_under_push()
+    assert core._g[1.0] == pytest.approx(0.27)

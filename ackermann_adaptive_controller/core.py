@@ -109,6 +109,7 @@ class AdaptiveCore:
         self._g_loaded = {1.0: False, -1.0: False}   # the ground came from a profile (another session)
         self._flat = {1.0: deque(maxlen=FLAT_RECORD), -1.0: deque(maxlen=FLAT_RECORD)}   # (t, ground) level, no stall
         self._held = deque()                      # (t, direction, ground): held back (_hold_ground)
+        self._recent = deque()                    # the same on any slope, STALL_LOOKBACK_T of it
         self._slope_seen = -math.inf              # last time the grade was over SLOPE_SKIP
         self._ground_P = {1.0: GROUND_START_SD ** 2, -1.0: GROUND_START_SD ** 2}   # its variance
         self._k = {1.0: K_PRIOR, -1.0: K_PRIOR}   # breakaway / rolling wire, per direction
@@ -124,6 +125,7 @@ class AdaptiveCore:
         # The guess's own throttle delay: every candidate predicts each sample;
         # the one in use changes when another predicts clearly better.
         self._glag = nearest(p.lon_delay)          # starts from the prior, learned from its own predictions
+        self._lag_since = -math.inf               # when the learning last changed it
         self._lag_err = deque(maxlen=GUESS_LAG_RECORD)
         self._lag_new = 0
         self._b_err = {1.0: deque(maxlen=GUESS_LAG_RECORD), -1.0: deque(maxlen=GUESS_LAG_RECORD)}
@@ -770,7 +772,7 @@ class AdaptiveCore:
         best = min(range(len(DELAYS)), key=lambda i: sums[i])
         cur = DELAYS.index(nearest(now))
         if best != cur and sums[cur] > (1.0 + DELAY_CLEARLY) * sums[best]:
-            self._glag = DELAYS[best]
+            self._glag, self._lag_since = DELAYS[best], self.now
             self.events.append(('throttle delay', f'{now:.2f} -> {DELAYS[best]:.2f} s: predicts the speed '
                                                   f'{math.sqrt(sums[cur] / sums[best]):.2f}x better'))
 
@@ -810,8 +812,13 @@ class AdaptiveCore:
         """One sample of pushed rolling on the level: the ground the guess now holds,
         held back EVIDENCE_HOLD_T -- a car that then comes to rest under the push (an
         obstacle, a stall) taught nothing on its way there (_stalled_under_push)."""
-        if self.level and finite(self._g[d]):
+        if not finite(self._g[d]):
+            return
+        if self.level:
             self._held.append((t, d, self._g[d]))
+        self._recent.append((t, d, self._g[d]))
+        while self._recent[0][0] < t - STALL_LOOKBACK_T:
+            self._recent.popleft()
 
     def _commit_ground(self, t):
         """Held samples no stall followed: the flat ground is the median of the last
@@ -825,11 +832,15 @@ class AdaptiveCore:
     def _stalled_under_push(self):
         """Came to rest with the wire pushing (an obstacle, a push too light for new
         ground or a hill): the samples held back are dropped, and the live ground goes
-        back to what it was before them -- it rose as the car slowed, and the next start
-        searches for what it needs anyway."""
+        back to the least it was in the last STALL_LOOKBACK_T -- it rose as the car
+        slowed, and the next start searches for what it needs anyway. On a slope too,
+        and from before a slow stop: wedged nose-down in a turn on grass the ground
+        rose 0.27 -> 0.70 over 3 s, stayed there, and the next start left at 0.93 m/s
+        on a 0.52 request (2026-11-09)."""
         d = self._roll_dir
-        before = next((g for _, dd, g in self._held if dd == d), None)
+        before = min((g for _, dd, g in self._recent if dd == d), default=None)
         self._held.clear()
+        self._recent.clear()
         if before is not None and before < self._g[d]:
             self._set_ground(d, before)
 
@@ -1155,14 +1166,24 @@ class AdaptiveCore:
         # gentle to undo either, and the overspeed net acts on measured speed,
         # an odometry delay late. Only then: in steady driving a prediction
         # that runs high is the ground still being learned (grass takes more).
-        if (self.now - self._launched_at < LAUNCH_GUARD_T
-                and want * sp > abs(cmd_v) * (1.0 + PREDICTED_OVERSHOOT)):
-            u = 0.0
+        # Eased off, not cut, when the model can be trusted to say how far over
+        # (a throttle delay learned short and not just corrected: with one too
+        # long the prediction is late, and only the cut holds a strong car --
+        # the damaged profile of test_starts): all of the wire up to PREDICTED_OVERSHOOT past the
+        # request, none of it from PREDICTED_OVERSHOOT_OFF. Cut at once at the
+        # first, every start went on, off, on (2026-11-09: 78 cuts in 75 starts,
+        # the car stepping).
+        guarded = self.now - self._launched_at < LAUNCH_GUARD_T
+        over = want * sp / abs(cmd_v) - 1.0
+        if guarded and over > PREDICTED_OVERSHOOT:
+            trusted = self._glag <= EASE_MAX_LAG and self.now - self._lag_since > EASE_AFTER_LAG_T
+            off = PREDICTED_OVERSHOOT_OFF if trusted else PREDICTED_OVERSHOOT
+            u *= clamp((off - over) / max(off - PREDICTED_OVERSHOOT, 1e-9), 0.0, 1.0)
         # Just broke free: never push harder than what moved it. The model
         # may be wrong (a weak b, a long delay: the drive law then asks for
         # far more), what just happened is not -- a person does not press on
         # once the car gives.
-        if self.now - self._launched_at < LAUNCH_GUARD_T and self._launch_push >= MIN_PUSH:
+        if guarded and self._launch_push >= MIN_PUSH:
             u = min(u, self._launch_push)
         return us, want * clamp(u, 0.0, 1.0)
 
