@@ -1,6 +1,6 @@
 """Starts the way a person drives: press until it gives, never press on once it
-gives, let off when it will not give, believe what it sees when it keeps
-seeing it, and take back from one runaway launch only what it proves.
+gives, believe what it sees when it keeps seeing it, and take back from one
+runaway launch only what it proves.
 
 The damaged profile is the robot's own of 2026-09-29 (a day on bad odometry):
 acceleration per wire 2.28 instead of 9.1, throttle delay 0.65 s instead of
@@ -10,7 +10,7 @@ against a 0.4 request, and the lunges taught it nothing."""
 import pytest
 
 from ackermann_adaptive_controller.core import AdaptiveCore
-from ackermann_adaptive_controller.policy import Policy, STALL_BACKOFF_T
+from ackermann_adaptive_controller.policy import Policy
 from plant import RobotPlant, drive, settle_sense
 from test_throttle import stop_go, trace, truth
 
@@ -76,39 +76,21 @@ def test_the_breakaway_is_learned_as_breakaway_not_as_ground():
     assert max(peaks) < 0.5, peaks                           # and no lunges for it
 
 
-def test_a_start_never_sits_on_the_ceiling():
-    """Held (a wall, no drive): it pushes up to its ceiling, lets off, and
-    tries again from below -- never full wire for long, and it says stalled."""
+def test_a_held_start_searches_to_the_ceiling_and_holds_it():
+    """Held (deep grass, a slope, a wall): it pushes up to its ceiling and stays there while motion is
+    asked -- no let-off, no giving up (Nav2's progress checker ends the attempt) -- and says stalled.
+    Asked to stop, the wire goes to zero."""
     core, plant = AdaptiveCore(Policy(launch_effort_limit=1.0)), RobotPlant()
     plant.static = 100.0
     t = settle_sense(core, plant)
-    drives, stalled = [], []
-    for _ in range(100):
-        out, t = drive(core, plant, lambda s: (0.4, 0.0), 0.1, t0=t)
-        drives.append(out.drive)
-        stalled.append(out.stalled)
-    assert max(drives) == pytest.approx(1.0)                       # it did search to the ceiling
-    run, longest = 0, 0
-    for u in drives:
-        run = run + 1 if u > 0.99 else 0
-        longest = max(longest, run)
-    assert longest * 0.1 <= STALL_BACKOFF_T + 0.2                   # never sat there
-    assert 0.0 in drives[drives.index(max(drives)):]                # let off
-    assert any(stalled)
-
-
-def test_when_a_held_car_gives_it_does_not_leave_at_full_push():
-    """Held for a while, then free (the 2026-09-29 stalls): the start after the
-    let-off comes from below, so the car leaves at its own breakaway. (Held 5 s, the
-    release falls in the let-off; for a release anywhere in the search see
-    test_a_held_car_that_gives_is_not_pushed_on_once_it_is_seen_moving.)"""
-    core, plant, t = learned_on_the_floor(Policy(launch_effort_limit=1.0))
-    static = plant.static
-    plant.static = 100.0
-    t, _, _ = trace(core, plant, (0.4, 0.0), 5.0, t)
-    plant.static = static
-    t, v, _ = trace(core, plant, (0.4, 0.0), 6.0, t)
-    assert max(v) < 0.4 * 1.3 + 0.1
+    t, _, outs = trace(core, plant, (0.4, 0.0), 15.0, t)
+    drives = [o.drive for o in outs]
+    first = next(i for i, u in enumerate(drives) if u > 0.99)
+    assert first * 0.1 < 5.0, first                                 # searched up to the ceiling
+    assert min(drives[first:]) > 0.99                               # and held it
+    assert all(o.stalled for o in outs[first:])
+    t, _, outs = trace(core, plant, (0.0, 0.0), 1.0, t)
+    assert outs[-1].drive == 0.0
 
 
 def test_a_runaway_launch_takes_back_a_ground_it_raised_from_its_stuck_push():
@@ -190,33 +172,9 @@ def test_a_start_interrupted_by_an_odometry_gap_begins_again_from_below():
     assert max(o.drive for o in outs) <= before + 0.02, [round(o.drive, 2) for o in outs]
 
 
-def test_a_car_that_never_moves_gives_up_until_asked_anew():
-    """Lifted or wedged, the start repeated ramp, ceiling, let-off forever
-    while the request stayed. After a few such starts it holds propulsion
-    off and says stalled -- until the request changes: a stop, or the other
-    way, and then it tries again."""
-    from ackermann_adaptive_controller.policy import START_GIVE_UP
-    core, plant = AdaptiveCore(Policy(launch_effort_limit=1.0)), RobotPlant()
-    plant.static = 100.0
-    t = settle_sense(core, plant)
-    t, _, outs = trace(core, plant, (0.4, 0.0), 40.0, t)
-    drives = [o.drive for o in outs]
-    ceilings = sum(1 for a, b in zip(drives, drives[1:]) if a > 0.99 and b < 0.99)
-    assert ceilings == START_GIVE_UP, ceilings
-    assert max(drives[-100:]) == 0.0 and all(o.stalled for o in outs[-100:])
-    assert core.mode == 'stuck' and any('giving up' in what for _, what in core.events)
-    t, _, outs = trace(core, plant, (0.4, 0.0), 5.0, t)        # the same request: still nothing
-    assert max(o.drive for o in outs) == 0.0
-    t, _, outs = trace(core, plant, (-0.4, 0.0), 3.0, t)       # the other way: it tries
-    assert min(o.drive for o in outs) < -0.1
-    t, _, outs = trace(core, plant, (0.0, 0.0), 1.0, t)
-    t, _, outs = trace(core, plant, (0.4, 0.0), 3.0, t)        # stopped, then asked again: it tries
-    assert max(o.drive for o in outs) > 0.1
-
-
 def test_a_held_car_that_gives_is_not_pushed_on_once_it_is_seen_moving():
     """Held, then free, at every point of the search: the release (the reviewer's sweep) falls in
-    the ramp, at the ceiling or in the let-off. The car is strong (9.1 m/s^2 per wire, the robot):
+    the ramp or at the ceiling. The car is strong (9.1 m/s^2 per wire, the robot):
     released under a push near the ceiling it is at ~1.45 m/s before the odometry can show it moved
     at all (0.09 s late, then a sample), and no controller can take that back. What it can do is
     stop pushing once it sees: before, the search went on rising until a second sample confirmed
@@ -226,7 +184,7 @@ def test_a_held_car_that_gives_is_not_pushed_on_once_it_is_seen_moving():
     import copy
     core0, plant0, t0 = learned_on_the_floor(Policy(launch_effort_limit=1.0), b0=9.1)
     report = []
-    for hold in [0.5 + 0.3 * i for i in range(14)]:       # 0.5 .. 4.4 s: ramp, ceiling, let-off
+    for hold in [0.5 + 0.3 * i for i in range(14)]:       # 0.5 .. 4.4 s: ramp, ceiling
         core, plant, t = copy.deepcopy((core0, plant0, t0))
         static, plant.static = plant.static, 100.0
         t, _, outs = trace(core, plant, (0.4, 0.0), hold, t)

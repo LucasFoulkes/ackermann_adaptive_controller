@@ -108,9 +108,12 @@ GROUND_START_SD = 0.05   # wire: how unsure it is of the ground after a restart
 GROUND_TELL = 0.05       # wire: the log tells each move of w0 this big
 PRED_T = 0.3             # s: a predicted speed gap is closed in about this (about the loop delay)
 START_MARGIN = 0.08      # a start pushes this much over the believed breakaway...
-START_SEARCH = 0.4       # ...and if the car has not moved one delay later, raises it this fast (wire/s)
+START_SEARCH = 0.4       # ...and if the car has not moved one delay later, raises it this fast (wire/s), up
+                         # to the start ceiling, and holds it there for as long as motion is asked: grass and
+                         # slopes need full wire for longer than a let-off allowed (2026-10-10: on grass the car
+                         # sat still under 1.5 s pushes at full, let off, gave up). Nav2 ends a stuck attempt
+                         # (progress checker), and lukuma's stuck_memory marks the spot.
 START_APPROACH = 0.5     # s: unsure of the ground (after a restart), it reaches the believed breakaway over this
-START_SEARCH_MAX = 1.5   # a stuck start pushes at most this x the believed breakaway (which rises while stuck)
 K_PRIOR = 1.45           # breakaway / rolling wire before starts have measured it
 K_MIN, K_MAX = 1.0, 3.0  # ...and the range it is learned (and saved) in
 COAST0 = 1.0             # m/s^2: coasting deceleration before stops have measured it
@@ -135,8 +138,8 @@ START_MOVE_MIN = 0.015   # m: moving the pushed way this far is a start (more wh
 
 # -- throttle: starts, reversals, safety -----------------------------------------
 LAUNCH_CAP = 0.6         # start ceiling unless launch_effort_limit is set
-NEUTRAL_DWELL = 0.4      # s at zero before a new direction: on the BTS7960 a plug reversal (full
-                         # wire one way to the other with the motor turning) is a current spike;
+NEUTRAL_DWELL = 0.4      # s at zero before a new direction: a plug reversal (full wire one way to
+                         # the other with the motor turning) is a current spike in any motor driver;
                          # when coasting to rest the wire is at zero from the cut, so it counts from there
 BRAKE_GAIN = 0.5         # wire per m/s while braking to a reversal (when coasting is not quicker: Stopping)
 BRAKE_MAX = 0.3
@@ -145,10 +148,6 @@ STALL_TIME = 0.6         # s wanted-but-not-moving before "stalled" (reported)
 PREDICTED_OVERSHOOT = 0.1   # just after breakaway, predicted speed past the request by this
 LAUNCH_GUARD_T = 2.5        # fraction takes propulsion off, for this long (s) after rolling began;
                             # for as long, the wire never goes past the push that broke the car free
-STALL_BACKOFF_T = 1.5    # s at the start ceiling without moving: let off...
-STALL_REST_T = 1.0       # ...for this long, then try again from below (never hold full wire)
-START_GIVE_UP = 3        # starts in a row let off that way: lifted, wedged or no drive -- no
-                         # propulsion until asked to stop or to go the other way
 OVERSPEED_RATIO = 1.5    # measured speed over this x request (plus the margin)
 OVERSPEED_MARGIN_FRAC = 0.3   # x v_op: takes propulsion off until back under. A net for
                               # runaways; any tighter it cuts every approach of an unlearned

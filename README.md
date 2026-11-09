@@ -107,8 +107,8 @@ state is on `/diagnostics` and in the profile.
   forward over the wire already sent to when this command lands (a Smith
   predictor). A start pushes (1 + `START_MARGIN`) * k * g at once -- while
   unsure of the ground (after a restart) from lower, reaching it over
-  `START_APPROACH` -- and searches upward (`START_SEARCH`, at most
-  `START_SEARCH_MAX` x that) only if the car has not moved; still stuck
+  `START_APPROACH` -- and searches upward (`START_SEARCH`, up to the start
+  ceiling) only if the car has not moved; still stuck
   under a push raises that start's target past it. Once it moves past what
   it pushed without moving, the ground is raised to that push / k (new
   ground), and taken back if the launch then runs away (it was held, not the
@@ -125,23 +125,22 @@ state is on `/diagnostics` and in the profile.
   being cut (coasting) or turned against the motion (braking) to rest,
   the median of recent stops, settled like the rest. A reversal coasts when
   that gets the car moving the other way sooner -- the wire is at zero
-  while it coasts, so the neutral pause runs meanwhile (on this H-bridge zero
-  is itself a brake; Stopping measures what it does); after braking it only
+  while it coasts, so the neutral pause runs meanwhile (whatever the motor
+  driver does at zero, Stopping measures it); after braking it only
   starts at rest -- and brakes otherwise (downhill, slippery). It brakes
   until both are known.
-The actuator time constants (`tau_s`, `tau_d`) are fixed (profile or parameters).
+The actuator time constants (`tau_s`, `tau_d`) are fixed (parameters; not saved in the profile).
 
 ## Safety behaviour
 
 Direction changes come to rest (coasting or braking, whichever gets the car
 going the other way sooner), with the wire at zero for `NEUTRAL_DWELL`
-before the new leg (no plug reversal: on the BTS7960 that is a current spike).
+before the new leg (no plug reversal: that is a current spike in any motor driver).
 From rest the throttle waits until the steering has turned.
-"Stalled" (motion wanted, none for `STALL_TIME`) is reported. A start never
-sits on its ceiling: after `STALL_BACKOFF_T` there it lets off for
-`STALL_REST_T` and tries again from below, and after `START_GIVE_UP` such
-starts the same way (lifted, wedged, no drive) it gives up -- mode `stuck`, no
-propulsion, a warning -- until asked to stop or to go the other way. An
+"Stalled" (motion wanted, none for `STALL_TIME`) is reported. A stuck start
+holds its ceiling for as long as motion is asked: grass and slopes need full
+wire for longer than a let-off allowed. Ending a stuck attempt is the
+navigator's job (its progress checker). An
 odometry gap stops output, and a start it interrupted begins again from below.
 A ROS clock that goes back stops output until it has run forward for
 `CLOCK_RECOVER_T` (`input_health.py`); the learner then restarts on the new
