@@ -25,8 +25,6 @@ setup(
     license='MIT',
     entry_points={
         'console_scripts': [
-            'ackermann_adaptive_controller = '
-            'ackermann_adaptive_controller.node:main',
             'nav2_capability_bridge = ackermann_adaptive_controller.nav2_capability_bridge:main',
             'simple_controller = ackermann_adaptive_controller.simple_node:main',
         ],

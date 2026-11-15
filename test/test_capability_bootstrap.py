@@ -2,33 +2,38 @@ import yaml
 import pytest
 from types import SimpleNamespace as NS
 from ackermann_adaptive_controller.capability_bootstrap import turning_limits
-from ackermann_adaptive_controller.core import AdaptiveCore
-from ackermann_adaptive_controller.policy import Policy
+from ackermann_adaptive_controller.simple import Settings, SimpleCore
 from ackermann_adaptive_controller.nav2_capability import TurningCapability
 
 
-def test_bootstrap_uses_controller_prior_when_no_recording_exists(tmp_path):
-    params={'state_file':str(tmp_path/'missing.yaml'),'prior_a0':2.,'radius_push_margin':1.2}
-    limits=turning_limits(params)
-    c=AdaptiveCore(Policy(prior_a0=2.,radius_push_margin=1.2))
-    assert limits['controller_radius']==pytest.approx(c.turning.min_turning_radius(c.model))
-    other=turning_limits(dict(params,prior_a0=3.))
-    assert other['controller_radius']!=limits['controller_radius']
+def test_without_a_saved_state_the_limits_are_the_controllers_guess(tmp_path):
+    limits = turning_limits({'state_file': str(tmp_path / 'missing.yaml'), 'curvature': 2.0})
+    assert limits['source'] == 'controller_prior' and not limits['turning_confirmed']
+    assert limits['controller_radius'] == pytest.approx(0.5)
+    assert limits['planner_radii']['forward_left'] == pytest.approx(0.5 * 1.2)
+    assert turning_limits({'state_file': str(tmp_path / 'missing.yaml'), 'curvature': 1.0})['controller_radius'] == pytest.approx(1.0)
 
 
-def test_bootstrap_uses_saved_model_not_a_nav2_constant(tmp_path):
-    p=Policy()
-    c=AdaptiveCore(p)
-    state=c.state();state['lateral']=[2.6,2.2,2.,1.8,0.,0.];state['n_lat']=100
-    path=tmp_path/'model.yaml';path.write_text(yaml.safe_dump(state))
-    expected=AdaptiveCore(p);assert expected.load_state(state)
-    limits=turning_limits({'state_file':str(path),'validate_lat':True})  # unknown keys ignored
-    assert limits['source']=='saved_controller_model'
-    assert limits['controller_radius']==pytest.approx(expected.turning.min_turning_radius(expected.model))
-    sides=expected.turning.side_radii(expected.model)
-    assert limits['controller_radii']==pytest.approx(sides)
-    assert limits['controller_radius']==pytest.approx(max(sides.values()))
-    assert limits['planner_radii']=={k:pytest.approx(r*p.radius_push_margin) for k,r in sides.items()}
+def test_with_a_saved_state_the_limits_are_what_was_learned(tmp_path):
+    core = SimpleCore(Settings())
+    for _ in range(40):
+        for steer in (-1.0, -0.5, 0.0, 0.5, 1.0):
+            core.curves[1].learn(steer, (1.25 if steer > 0 else 1.0) * steer)
+    core.kept_steering[1] = core.curves[1].copy()
+    path = tmp_path / 'state.yaml'
+    path.write_text(yaml.safe_dump(core.state()))
+    limits = turning_limits({'state_file': str(path), 'radius_push_margin': 1.5, 'something_else': True})
+    assert limits['source'] == 'saved_controller_model' and limits['turning_confirmed']
+    assert limits['controller_radii']['forward_left'] == pytest.approx(0.8, rel=0.02)
+    assert limits['controller_radii']['forward_right'] == pytest.approx(1.0, rel=0.02)
+    assert limits['controller_radius'] == pytest.approx(max(limits['controller_radii'].values()))
+    assert limits['planner_radii']['forward_left'] == pytest.approx(1.5 * 0.8, rel=0.02)
+
+
+def test_a_state_that_cannot_load_falls_back_to_the_guess(tmp_path):
+    path = tmp_path / 'state.yaml'
+    path.write_text('version: 9')
+    assert turning_limits({'state_file': str(path)})['source'] == 'controller_prior'
 
 
 def test_unconfirmed_working_model_updates_nav2_in_both_directions(tmp_path):
@@ -71,11 +76,3 @@ def test_the_planner_lattice_follows_each_side_with_hysteresis(tmp_path):
     assert (meta['left_turning_radius'],meta['right_turning_radius'])==pytest.approx((.96,1.2))
     assert meta['turning_radius']==pytest.approx(1.2) and meta['grid_resolution']==.05
     assert sent[-1].startswith(str(tmp_path))
-
-
-def test_bootstrap_falls_back_to_the_prior_on_a_profile_that_cannot_load(tmp_path):
-    """n_lat: .inf raised OverflowError out of load_state, and the launch with it."""
-    state=AdaptiveCore().state();state['n_lat']=float('inf')
-    path=tmp_path/'model.yaml';path.write_text(yaml.safe_dump(state))
-    assert '.inf' in path.read_text()
-    assert turning_limits({'state_file':str(path)})['source']=='controller_prior'

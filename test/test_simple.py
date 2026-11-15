@@ -172,36 +172,26 @@ def test_a_held_car_gets_more_throttle_up_to_the_ceiling_then_is_let_go_and_trie
     assert outs[-1].drive == 0.0 and not outs[-1].stalled
 
 
-def test_a_sagging_supply_takes_the_throttle_off_and_leaves_the_car_a_little_less():
-    """The node reads the board's under-voltage alarm; the core is told. Off for a moment, then a
-    little less than the most it had pulled, never less than moving takes, and back with time."""
+def test_a_limit_on_the_throttle_is_kept_to_but_never_under_what_starting_takes():
+    """Whoever watches the battery hands the core a limit. It keeps to it; at zero it sends none; and
+    a limit under what starting takes is taken as that, because less only makes the car stand and hum
+    (2026-11-15: left with 0.11 where rolling took 0.25)."""
     core, plant = SimpleCore(), car()
     t, _, _ = run(core, plant, (0.4, 0.0), 6.0, 0.1)
+    easy = plant.kinetic
     plant.kinetic = 3.0                                               # climbing something: far more throttle
-    t, _, outs = run(core, plant, (0.4, 0.0), 1.5, t)
-    pulled = max(o.drive for o in outs)
-    assert pulled > 0.5
-    t, _, _ = run(core, plant, (0.0, 0.0), 0.3, t)                    # the alarm comes late: the throttle is off already
-    core.supply_low(t)
-    assert core.eased == pytest.approx(0.85 * pulled, abs=0.01)       # from what was pulled, not from that instant
-    t, _, outs = run(core, plant, (0.4, 0.0), 1.2, t)
-    assert all(o.drive == 0.0 for o in outs)                          # off, for a moment
+    core.limit = 0.4
     t, _, outs = run(core, plant, (0.4, 0.0), 3.0, t)
-    assert 0.3 < max(o.drive for o in outs) <= 0.85 * pulled + 0.15   # then less than it had pulled, but enough to move
-    assert any(what == 'supply' for what, _ in core.events)
-    core.most(t + 10.0)
-    assert core.eased is None                                         # ten seconds on it is all back
-
-
-def test_a_sagging_supply_never_leaves_the_car_less_than_moving_takes():
-    """An alarm with hardly any throttle on (2026-11-15: 0.16) left the car 0.11, where rolling took 0.25."""
-    core, plant = SimpleCore(), car()
-    t, _, _ = run(core, plant, (0.3, 0.0), 6.0, 0.1)
-    t, _, _ = run(core, plant, (0.0, 0.0), 3.0, t)
-    core.supply_low(t)
-    assert core.eased >= core.ways[1].breakaway + 0.05 > core.ways[1].resistance
-    t, v, _ = run(core, plant, (0.3, 0.0), 6.0, t)
-    assert mean(v[-15:]) == pytest.approx(0.3, abs=0.04)              # it drives on
+    assert max(o.drive for o in outs) == pytest.approx(0.4)
+    core.limit = 0.0
+    t, _, outs = run(core, plant, (0.4, 0.0), 1.0, t)
+    assert all(o.drive == 0.0 for o in outs) and core.mode == 'coast'
+    plant.kinetic, core.limit = easy, 0.05
+    t, v, outs = run(core, plant, (0.3, 0.0), 6.0, t)
+    assert max(o.drive for o in outs) <= core.ways[1].breakaway + 0.05 + 1e-9
+    assert mean(v[-15:]) == pytest.approx(0.3, abs=0.04)              # and with that it drives
+    core.limit = 1.0
+    assert core.most() == 0.6                                         # no limit: the ceiling
 
 
 def test_bad_inputs_and_gaps_stop_it():
@@ -307,8 +297,8 @@ def test_the_real_drive_believed_whole_still_ends_with_a_model_that_was_good(mon
 
 
 def test_odometry_that_jumps_is_not_driven_on_nor_learned_from_until_it_is_quiet():
-    """While it jumps the car is driven by hand (the throttle from the request); what was learned
-    stays as it was; a second after the last jump the odometry is believed again."""
+    """While it jumps the core does not drive (it says so, and sends nothing); what was learned stays
+    as it was; a second after the last jump the odometry is believed again."""
     core, plant = SimpleCore(), car()
     t, _, _ = run(core, plant, (0.4, 0.0), 5.0, 0.1)
     learned = (core.ways[1].b, core.ways[1].resistance)
@@ -316,17 +306,16 @@ def test_odometry_that_jumps_is_not_driven_on_nor_learned_from_until_it_is_quiet
     for i in range(6):                                                # the pose jumps 30 cm back and forth
         out = core.step(t, x + 0.3 * ((i + 1) % 2), y, psi, 0.4, 0.0)
         t += 0.1
-    assert core.mode == 'blind' and out.drive > 0.0 and (core.ways[1].b, core.ways[1].resistance) == learned
-    assert core.step(t, x, y, psi, 0.0, 0.0).drive == 0.0             # by hand: nothing asked, nothing sent
+    assert not core.following and out.drive == 0.0 and (core.ways[1].b, core.ways[1].resistance) == learned
     t += 0.1
     for _ in range(8):                                                # quiet again, but not yet for long
         core.step(t, x, y, psi, 0.4, 0.0)
         t += 0.1
-        assert core.mode == 'blind'
+        assert not core.following
     for _ in range(6):
         core.step(t, x, y, psi, 0.4, 0.0)
         t += 0.1
-    assert core.mode != 'blind' and (core.ways[1].b, core.ways[1].resistance) == learned
+    assert core.following and (core.ways[1].b, core.ways[1].resistance) == learned
 
 
 def test_a_car_moved_by_hand_teaches_the_steering_nothing():
@@ -473,51 +462,16 @@ def test_what_it_learned_survives_a_restart_and_a_damaged_file_does_not_load():
 
 # -- without odometry --------------------------------------------------------------------------
 
-def test_without_odometry_the_person_drives():
-    """The throttle follows the request (none at none, what kept it rolling at the least, the most at
-    the full request), the steering comes from the curves, and nothing that was learned is touched."""
-    core, plant = SimpleCore(), car()
-    t, _, _ = run(core, plant, (0.4, 0.4 * 0.5), 6.0, 0.1)
-    learned = (core.ways[1].b, core.ways[1].resistance, core.ways[1].breakaway, list(core.curves[1].mean))
-    rolling = core.ways[1].resistance
-    outs = []
-    for asked in (0.0, 0.05, 0.25, 0.5, 9.0, -0.25):
-        for _ in range(12):
-            t += 0.1
-            out = core.blind(t, asked, 0.0, full=0.5)
-        outs.append(out.drive)
-    assert outs[0] == 0.0 and core.mode == 'blind'
-    assert outs[1] == pytest.approx(rolling + (0.6 - rolling) * 0.1, abs=0.01)
-    assert outs[2] == pytest.approx(rolling + (0.6 - rolling) * 0.5, abs=0.01)
-    assert outs[3] == pytest.approx(0.6) and outs[4] == pytest.approx(0.6)       # the ceiling, never more
-    assert outs[5] < 0.0                                                          # backing: it never rolled that way,
-    assert abs(outs[5]) == pytest.approx(0.6 * 0.5, abs=0.01)                     # so from nothing up
-    for _ in range(12):
-        t += 0.1
-        out = core.blind(t, 0.3, 0.3 * 9.0, full=0.5)
-    assert out.steer == pytest.approx(core.curves[1].steer_for(9.0), abs=0.01)    # all the steering there is
-    assert (core.ways[1].b, core.ways[1].resistance, core.ways[1].breakaway, list(core.curves[1].mean)) == learned
-
 
 def test_odometry_that_comes_back_is_driven_on_again():
+    """A gap: the core says it is not following and sends nothing; the car, driven by hand meanwhile
+    or not, is picked up again as it is when the odometry is back."""
     core, plant = SimpleCore(), car()
     t, _, _ = run(core, plant, (0.4, 0.0), 5.0, 0.1)
-    for _ in range(20):                                               # two seconds without: by hand, the car rolls on
-        t += 0.1
-        out = core.blind(t, 0.4, 0.0, full=0.5)
-        for _ in range(5):
-            plant.step(out.steer, out.drive, 0.02)
-    t, v, outs = run(core, plant, (0.4, 0.0), 6.0, t + 0.1)
-    assert core.mode == 'drive' and mean(v[-20:]) == pytest.approx(0.4, abs=0.04)
-
-
-def test_without_odometry_the_steering_still_moves():
-    """Odometry that jumps hands over to the person within the same sample: the steering must go on
-    at the servo's pace (it stood still: the step between samples was read as none)."""
-    core, plant = SimpleCore(), car()
-    t, _, _ = run(core, plant, (0.4, 0.0), 5.0, 0.1)
-    x, y, psi = plant.observe()
-    for i in range(8):
-        out = core.step(t, x + 0.3 * ((i + 1) % 2), y, psi, 0.4, 0.4 * 9.0)
-        t += 0.1
-    assert core.mode == 'blind' and out.steer > 0.5
+    assert core.following
+    for _ in range(100):                                              # two seconds without: someone else drives
+        plant.step(0.0, 0.3, 0.02)
+    out = core.step(t + 2.0, *plant.observe(), 0.4, 0.0)
+    assert not core.following and out.drive == 0.0
+    t, v, outs = run(core, plant, (0.4, 0.0), 6.0, t + 2.1)
+    assert core.following and core.mode == 'drive' and mean(v[-20:]) == pytest.approx(0.4, abs=0.04)

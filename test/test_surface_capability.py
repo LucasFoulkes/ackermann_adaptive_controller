@@ -1,40 +1,25 @@
 """What navigation learns from the starts: creep speed and launch time."""
 from types import SimpleNamespace as NS
 import pytest
-from ackermann_adaptive_controller.core import AdaptiveCore
 from ackermann_adaptive_controller.nav2_capability import SurfaceCapability
 
 
-def test_surface_measurements_survive_a_restart():
-    core = AdaptiveCore()
-    core.lunge.add(0.45); core.launch_time.add(3.2)
-    fresh = AdaptiveCore()
-    assert fresh.load_state(core.state())
-    assert list(fresh.lunge.vals) == [0.45] and list(fresh.launch_time.vals) == [3.2]
-
-
-class Pusher(SurfaceCapability):
-    """The bridge's surface pusher fed what the controller publishes for a
-    core with these measurements."""
-
-    def tick(self):
-        cap = AdaptiveCore.capability(self.core)
-        super().tick(cap['creep_speed'], cap['launch_time'])
-
-
 def pusher(creep=None, launch=None, v_op=0.31):
-    from test_boundaries import FakeParameterClient
+    """The bridge's surface pusher, and a tick() that feeds it what a controller reports for these
+    measurements: the creep speed no higher than the operating speed, the launch time with the
+    delays (0.2 + 0.125 s) on top; zero for what is not known."""
+    from fakes import FakeParameterClient
     calls = []
     node = NS(get_logger=lambda: NS(info=lambda *_: None, warn=lambda *_: None))
-    cap = Pusher(node, dict(publish_surface_limits=True, controller_server='/controller',
+    cap = SurfaceCapability(node, dict(publish_surface_limits=True, controller_server='/controller',
         approach_speed_param='FollowPath.min_approach_linear_velocity',
         regulated_min_speed_param='FollowPath.regulated_linear_scaling_min_speed',
         stuck_allowance_param='progress_checker.stuck_time_allowance',
         movement_allowance_param='progress_checker.movement_time_allowance'),
         make_client=lambda *_: FakeParameterClient(calls))
-    cap.core = NS(creep_speed=lambda: creep, launch_duration=lambda: launch, v_op=v_op,
-                  policy=NS(tau_d=0.2, lon_delay=0.45), model=None,
-                  turning=NS(confirmed=False, min_turning_radius=lambda _: 1.0, side_radii=lambda _: {}))
+    reported = (min(creep, v_op) if creep else 0.0, launch + 0.325 if launch else 0.0)
+    tick = cap.tick
+    cap.tick = lambda: tick(*reported)
     return cap, calls
 
 
@@ -89,25 +74,12 @@ def test_long_launches_never_push_the_stuck_window_past_the_movement_window():
     assert 'FollowPath.min_approach_linear_velocity' in sent  # unmeasured creep: floor is re-asserted
 
 
-def test_capability_reports_unknown_as_zero_and_caps_creep_at_the_operating_speed():
-    core = NS(creep_speed=lambda: None, launch_duration=lambda: None, v_op=0.0,
-              policy=NS(tau_d=0.2, lon_delay=0.45), model=None, turning=NS(
-                  confirmed=True, min_turning_radius=lambda _: 0.9, side_radii=lambda _: dict(forward_left=0.6)))
-    assert AdaptiveCore.capability(core) == dict(min_turning_radius=0.9, min_turning_radius_forward_left=0.6,
-                                                 turning_confirmed=True, creep_speed=0.0, launch_time=0.0)
-    core.creep_speed, core.launch_duration = (lambda: 0.45), (lambda: 3.0)
-    assert AdaptiveCore.capability(core)['creep_speed'] == 0.0     # no operating speed yet
-    core.v_op = 0.31
-    cap = AdaptiveCore.capability(core)
-    assert cap['creep_speed'] == pytest.approx(0.31) and cap['launch_time'] == pytest.approx(3.325)
-
-
 def test_retrying_an_unanswered_request_does_not_crash(monkeypatch):
     # On the robot Nav2 was slow to answer; the retry cancelled the old
     # request, whose done callback ran at once and removed the same entry,
     # so the pusher raised KeyError and nav2_capability_bridge died.
     import ackermann_adaptive_controller.nav2_capability as nc
-    from test_boundaries import FakeParameterClient
+    from fakes import FakeParameterClient
     calls, clock = [], [100.0]
     monkeypatch.setattr(nc.time, "monotonic", lambda: clock[0])
     node = NS(get_logger=lambda: NS(info=lambda *_: None, warn=lambda *_: None))

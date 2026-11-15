@@ -37,9 +37,10 @@ The file is small pieces, each one rule, and the core that joins them:
     Latch   is the car rolling, and which way
     Way     one direction of travel: b, resistance, breakaway
 
-Three things are there for the hardware and not for the control, each in one place: `blind` (no
-odometry: the person drives), `supply_low` with `most` (a sagging battery gets less throttle), and
-the let-go of a car that does not move at the most it is given.
+The core drives on odometry or not at all: `following` says which. What happens without it (a
+person driving by hand) is not its business, nor is the battery: it is handed a `limit` on the
+throttle and keeps to it. One rule is here for the motor's sake: a car that does not move at the
+most it is given is let go.
 
 Per direction because a car backing up is a different car. Nothing here does I/O: the node
 (simple_node.py) feeds poses and requests in and sends what comes out; the tests drive the same
@@ -51,7 +52,7 @@ from dataclasses import dataclass
 
 from .motion import TwistEstimator
 
-MODES = ('stop', 'start', 'drive', 'coast', 'blind')
+MODES = ('stop', 'start', 'drive', 'coast')
 LIMITS = dict(b=(3.0, 40.0), resistance=(0.02, 0.9), breakaway=(0.05, 0.9))
 MIN_PUSH = 0.03             # throttle under this does not push
 MIN_SPEED = 0.03            # [m/s] a request under this is a request to stand
@@ -100,12 +101,8 @@ ROLLING = 0.8               # of what broke the car free: the first guess at wha
 BREAK_BLEND = 0.5           # how far one start moves the remembered breakaway
 STALLED_AFTER = 2.0         # [s] asked to start and not moving: reported
 
-# the hardware
 LET_GO_AFTER, LET_GO_FOR = 1.5, 2.0     # [s] at the most throttle without moving: let go; and for how long
-EASE_TO, EASE_FOR = 0.85, 1.5       # the supply sagged: the most pulled just before x this is the new most,
-                                    # after this long at zero
-EASE_LOOK, EASE_OVER = 2.0, 0.05    # "just before": this many seconds; and never under the breakaway plus this
-EASE_BACK = 0.03            # [throttle/s] the most comes back this fast
+OVER = 0.05                 # a limit on the throttle is never taken under the breakaway plus this
 
 
 @dataclass
@@ -403,7 +400,9 @@ class SimpleCore:
         self.at_most_since = None               # ...since when at its most without moving
         self.wanted_since = None                # since when it has been asked to move and has not
         self.zero_since = -math.inf             # since when the throttle has been at zero (None: it is not)
-        self.eased, self.eased_t, self.rest_until = None, 0.0, -math.inf    # a most learned from the supply; a rest
+        self.rest_until = -math.inf             # letting go of a car that does not move: until when
+        self.limit = 1.0                        # the most throttle allowed from outside, 0..1 (see most)
+        self.following = False                  # driving on odometry (else it stands, and says so)
         self.events = []                        # (what, what happened), for the node's log
 
     # -- what was sent -------------------------------------------------------------------
@@ -427,11 +426,13 @@ class SimpleCore:
         ok = all(math.isfinite(n) for n in (t, x, y, psi))
         sample = self.twist.update(t, x, y, psi) if ok else None
         if sample is None or sample[0] > 0.5:    # the first pose, a bad one, or a gap: stand, start again
+            self.trust.forget()
             return self._halt(t if ok else self.t)
+        if not self._take(t, *sample):          # the odometry cannot be believed: stand until it can
+            return self._halt(t)
         if not (math.isfinite(cmd_v) and math.isfinite(cmd_w)):
             cmd_v = cmd_w = 0.0
-        if not self._take(t, *sample):
-            return self.blind(t, cmd_v, cmd_w)  # the odometry cannot be believed: by hand until it can
+        self.following = True
         return self._send(t, self._steering(cmd_v, cmd_w), self._throttle(t, cmd_v))
 
     def watch(self, t, v, w, steer, throttle):
@@ -447,12 +448,16 @@ class SimpleCore:
 
     def _take(self, t, h, v, w):
         """One sample of speed and yaw rate: learned from if it can be believed. False while it
-        cannot even be driven on."""
+        cannot even be driven on.
+
+        (2026-11-15, outdoors: the odometry went every few seconds, +-0.9 m/s read while standing. A
+        car that only stands then is no use, so someone has to be able to drive it by hand meanwhile:
+        lukuma's hand_drive does, when `following` is False.)"""
         self.t, self.h, self.v, self.w = t, h, v, w
         verdict = self.trust.check(t, h, v, w)
         if (verdict == 'jumping') != self.jumping:
             self.jumping = not self.jumping
-            self.events.append(('odometry', 'it jumps: by hand, and learning nothing, until it is quiet'
+            self.events.append(('odometry', 'it jumps: not driven on, and nothing learned, until it is quiet'
                                 if self.jumping else 'quiet again'))
         if verdict == 'ok':
             if self.latch.update(t, v):
@@ -462,29 +467,10 @@ class SimpleCore:
             self._learn_steering(t)
         return verdict != 'jumping'
 
-    def blind(self, t, cmd_v, cmd_w, full=0.5):
-        """No odometry to go by (it is lost, or jumps): the person drives. The steering from the curves
-        as ever; the throttle straight from the request, nothing at none, what kept the car rolling at
-        the least, the most it is given at `full` [m/s]. Nothing is learned and nothing is checked: there
-        is nothing to check it against.
-
-        Without this the car stood whenever the odometry went, and outdoors it went every few seconds
-        (2026-11-15: blind 4 s at a time, +-0.9 m/s read while standing; each start had under a second
-        before the next loss and never got past 0.35 of throttle)."""
-        self.latch, self.start_t, self.wanted_since, self.mode = Latch(), None, None, 'blind'
-        if not (math.isfinite(cmd_v) and math.isfinite(cmd_w)):
-            cmd_v = cmd_w = 0.0
-        want, throttle = self._wanted(cmd_v), 0.0
-        if want and t >= self.rest_until:
-            least, most = self.ways[want].resistance, self.most(t)
-            throttle = want * min(most, least + (most - least) * min(1.0, abs(cmd_v) / full))
-        if t != self.t:                         # (called by step, the sample's own step stands)
-            self.h, self.t = (clamp(t - self.t, 0.0, 0.2) if self.t is not None else 0.0), t
-        return self._send(t, self._steering(cmd_v, cmd_w), throttle)
-
     def _halt(self, t):
-        self.trust.forget()
-        self.latch, self.mode = Latch(), 'stop'
+        """Not driving on odometry: zero out, and from rest again when it is back."""
+        self.following, self.latch, self.mode = False, Latch(), 'stop'
+        self.wanted_since = None
         self.start_t = self.at_most_since = None
         self.steer = self.drive = 0.0
         if t is not None:
@@ -569,9 +555,9 @@ class SimpleCore:
         if not want:
             self.mode, self.start_t = 'stop', None
             return 0.0
-        # Off: rolling the wrong way (at zero this car brakes itself), or letting go of something
-        # that does not move, or of a supply that sagged.
-        if (rolling and self.latch.dir != want) or t < self.rest_until:
+        # Off: rolling the wrong way (at zero this car brakes itself), letting go of something that
+        # does not move, or allowed no throttle at all.
+        if (rolling and self.latch.dir != want) or t < self.rest_until or self.most() <= 0.0:
             self.mode, self.start_t, self.at_most_since = 'coast', None, None
             return 0.0
         way = self.ways[want]
@@ -586,7 +572,7 @@ class SimpleCore:
             return 0.0                          # to rest was at zero already and counts
         if self.start_t is None:
             self.start_t, self.broke = t, None
-        self.mode, most = 'start', self.most(t)
+        self.mode, most = 'start', self.most()
         if want * self.v > HINT:
             # The first sign of motion, a sample before the latch believes it: from here the car
             # needs what keeps it rolling, not what freed it. Every sample the breakaway push stays
@@ -623,7 +609,7 @@ class SimpleCore:
                                     f'{before:.2f} -> {way.breakaway:.2f} throttle'))
         self.mode, self.start_t = 'drive', None
         self.predicted = self._ahead(t, way)
-        return clamp(way.resistance + (asked - self.predicted) / (way.b * self.set.close_in), 0.0, self.most(t))
+        return clamp(way.resistance + (asked - self.predicted) / (way.b * self.set.close_in), 0.0, self.most())
 
     def _ahead(self, t, way):
         """The speed (the way it rolls) the car will have when a command sent now takes hold: the
@@ -636,33 +622,13 @@ class SimpleCore:
                 speed = max(0.0, speed + way.b * (push - way.resistance) * (t1 - t0))
         return speed
 
-    # -- the hardware ----------------------------------------------------------------------
-
-    def most(self, t):
-        """The most throttle the car is given now: the ceiling, or less after the supply sagged, coming
-        back slowly."""
-        if self.eased is not None:
-            self.eased, self.eased_t = self.eased + EASE_BACK * max(t - self.eased_t, 0.0), t
-            if self.eased >= self.set.max_throttle:
-                self.eased = None               # all the way back
-        return self.set.max_throttle if self.eased is None else self.eased
-
-    def supply_low(self, t):
-        """The computer's supply is sagging (the node reads the board's under-voltage alarm): off the
-        throttle at once, and from now on a little less than the most that was pulled just before --
-        but never less than the car needs to start on level ground. (If the hill takes more than the
-        supply can give, the car stays on the hill: that is the battery, and better than a reset.)
-
-        Not the throttle of that instant: by then it is already coming off, and that left the car
-        0.10-0.17 where rolling took 0.25 (2026-11-15 11:45: stood 27 s of 49 on a 15 degree climb)."""
-        if t < self.rest_until:
-            return
-        pulled = max((abs(u) for stamp, _, u in self.commands if stamp >= t - EASE_LOOK), default=0.0)
-        needed = max(way.breakaway for way in self.ways.values()) + EASE_OVER
-        self.eased, self.eased_t = min(self.set.max_throttle, max(EASE_TO * pulled, needed)), t
-        self.rest_until = t + EASE_FOR
-        self.events.append(('supply', f'under-voltage after pulling up to {pulled:.2f} of throttle: off for {EASE_FOR} s, '
-                                      f'then no more than {self.eased:.2f}'))
+    def most(self):
+        """The most throttle the car is given: the ceiling, or the limit handed in from outside (`limit`,
+        0..1: whoever watches the battery). None at all at zero; otherwise never under what starting
+        takes, because a car left with less than that only stands and hums."""
+        if self.limit <= 0.0:
+            return 0.0
+        return min(self.set.max_throttle, max(self.limit, max(way.breakaway for way in self.ways.values()) + OVER))
 
     # -- steering ------------------------------------------------------------------------
 

@@ -1,31 +1,31 @@
-"""Initialize navigation from the same learned model used by the controller."""
+"""Start navigation from what the controller has learned of the car's turning."""
+import math
 from dataclasses import fields
 from pathlib import Path
-import math
+
 import yaml
-from .core import AdaptiveCore
-from .policy import Policy
+
+from .simple import Settings, SimpleCore
+
+PLANNER_MARGIN = 1.2        # the planner's arcs are this much wider than the car's tightest
 
 
 def turning_limits(parameters):
-    policy = Policy(**{f.name: parameters[f.name] for f in fields(Policy)
-                       if f.name in parameters})
-    core = AdaptiveCore(policy)
-    source = 'controller_prior'
-    path = Path(parameters.get('state_file', str(Path.home()/'.ros/ackermann_adaptive_controller.yaml'))).expanduser()
-    if path.exists():
-        try:
-            data = yaml.safe_load(path.read_text())
-            restored = AdaptiveCore(policy)
-            if restored.load_state(data):
-                core = restored
-                source = 'saved_controller_model'
-        except Exception:        # any profile that cannot be used: the prior, as the controller does
-            pass
-    radius = core.turning.min_turning_radius(core.model)
-    sides = core.turning.side_radii(core.model)
-    planner = {side: r * policy.radius_push_margin for side, r in sides.items()}
-    if not all(math.isfinite(v) and v > 0 for v in (radius, *sides.values(), *planner.values())):
+    """The four turning radii (forward/reverse, left/right) from the controller's saved state, or
+    from its guess where there is none that loads; and those times `radius_push_margin` for the
+    planner."""
+    settings = Settings(**{f.name: float(parameters[f.name]) for f in fields(Settings) if f.name in parameters})
+    core, source = SimpleCore(settings), 'controller_prior'
+    path = Path(parameters.get('state_file', str(Path.home() / '.ros/simple_controller.yaml'))).expanduser()
+    try:
+        if core.load(yaml.safe_load(path.read_text())):
+            source = 'saved_controller_model'
+    except Exception:           # no file, or one that cannot be used: the guess, as the controller does
+        pass
+    sides, confirmed = core.radii()
+    margin = float(parameters.get('radius_push_margin', PLANNER_MARGIN))
+    planner = {side: r * margin for side, r in sides.items()}
+    if not all(math.isfinite(v) and v > 0 for v in (*sides.values(), *planner.values())):
         raise ValueError('Controller cannot provide finite positive turning limits')
-    return dict(controller_radius=radius, controller_radii=sides, planner_radii=planner,
-                source=source, turning_confirmed=core.turning.confirmed)
+    return dict(controller_radius=max(sides.values()), controller_radii=sides, planner_radii=planner,
+                source=source, turning_confirmed=confirmed)
