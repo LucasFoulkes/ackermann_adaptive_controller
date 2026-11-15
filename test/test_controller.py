@@ -141,8 +141,8 @@ def test_a_change_of_direction_comes_to_rest_first():
     core, plant = Controller(), car()
     t, _, _ = run(core, plant, (0.4, 0.0), 6.0, 0.1)
     t, v, outs = run(core, plant, (-0.35, 0.0), 6.0, t)
-    assert all(o.drive >= 0.0 or s < 0.03 for o, s in zip(outs, v))   # never reverse throttle while rolling forward
-    stood = next(i for i, s in enumerate(v) if s < 0.03)
+    assert all(o.drive >= 0.0 or s < 0.15 for o, s in zip(outs, v))   # no reverse throttle while really rolling forward
+    stood = next(i for i, s in enumerate(v) if s < 0.15)
     pushed = next(i for i, o in enumerate(outs) if o.drive < 0.0)
     assert pushed - stood <= 2                                        # and no waiting once it stands (0.1 s steps)
     assert mean(v[-20:]) == pytest.approx(-0.35, abs=0.03)
@@ -478,3 +478,18 @@ def test_odometry_that_comes_back_is_driven_on_again():
     assert not core.following and out.drive == 0.0
     t, v, outs = run(core, plant, (0.4, 0.0), 6.0, t + 2.1)
     assert core.following and core.mode == 'drive' and mean(v[-20:]) == pytest.approx(0.4, abs=0.04)
+
+
+def test_a_stuck_car_whose_odometry_creeps_can_still_be_backed_out():
+    """2026-11-15: nose-down in a hole, not moving, the odometry read 0.05-0.11 m/s forward; asked to
+    back out, the car was given no throttle for as long as it was asked."""
+    core, plant = Controller(), car()
+    t, _, _ = run(core, plant, (0.4, 0.0), 5.0, 0.1)
+    x, y, psi = plant.observe()
+    drives = []
+    for i in range(30):                                               # three seconds: the pose creeps on at 0.08 m/s
+        t += 0.1
+        x += 0.008
+        drives.append(core.step(t, x, y, psi, -0.4, 0.0).drive)
+    assert min(drives) < -0.1                                         # it pushes backward
+    assert next(i for i, d in enumerate(drives) if d < 0.0) <= 12     # within about a second

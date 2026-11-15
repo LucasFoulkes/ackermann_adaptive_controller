@@ -89,6 +89,7 @@ DISTRUST = 1.0              # [s] nothing is learned for this long after such a 
 # Latch
 MOVE, REST = 0.06, 0.03     # [m/s] over MOVE twice running: rolling; under REST for REST_FOR: at rest
 REST_FOR = 0.3              # [s]
+CRAWL = 0.15                # [m/s] slower than this, throttle the other way is not braking a moving car
 
 # the observer
 TELL = 0.5                  # [m/s^2] a sample teaches b where the model expects the speed to change this fast
@@ -556,11 +557,13 @@ class Controller:
         if not want:
             self.mode, self.start_t = 'stop', None
             return 0.0
-        # Asked the other way while rolling: off (at zero this car brakes itself) until it is as good
-        # as standing, and then it stands: the latch's own wait for rest is to tell a stop from a slow
-        # stretch, and here the throttle is off and nothing else is wanted. (2026-11-15: a change of
-        # direction took 0.8-1.0 s, a third of it waiting at rest for that.)
-        if rolling and self.latch.dir != want and abs(self.v) < REST:
+        # Asked the other way while rolling: off (at zero this car brakes itself) until it only crawls,
+        # and then it counts as standing. Not "until the odometry reads nothing": stuck nose-down in a
+        # hole (2026-11-15 16:49) the odometry read 0.05-0.11 m/s forward for as long as the car sat
+        # there, and four seconds of asking to back out were answered with no throttle at all. Nor the
+        # latch's own wait for rest, which is there to tell a stop from a slow stretch (a change of
+        # direction took 0.8-1.0 s, a third of it that wait).
+        if rolling and self.latch.dir != want and abs(self.v) < CRAWL:
             self.latch.stopped()
             rolling = False
         # Off: still rolling the wrong way, letting go of something that does not move, or allowed
