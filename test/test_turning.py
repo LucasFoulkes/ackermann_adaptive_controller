@@ -104,3 +104,28 @@ def test_a_weak_side_does_not_keep_the_strong_side_from_being_measured():
     assert core.turning.cells['left'].confirmed
     radii = core.turning.side_radii(core.model)
     assert radii['forward_left'] < 0.7 * radii['forward_right']
+
+
+def test_a_turn_asked_tighter_than_the_limit_gets_full_lock():
+    """The cell's limit and the model's gain are two estimates: where the gain is the higher
+    (2026-11-15, forward left: limit 1.44 1/m, gain 2.2) the inverse of the capped curvature stopped
+    at 0.66-0.74 of the steering however long full lock was asked, and the lock was never driven."""
+    core = AdaptiveCore()
+    limit = core.turning.curvature_limit(core.model, 'left', 0.4)
+    within = core._steer(0.0, 0.4, 0.4 * 0.8 * limit, 0.07)
+    assert within == pytest.approx(0.8, abs=0.02)
+    assert core._steer(0.0, 0.4, 0.4 * 2.0 * limit, 0.07) == 1.0
+    assert core._steer(0.0, 0.4, -0.4 * 2.0 * limit, 0.07) == -1.0
+    assert core._steer(0.0, -0.4, 0.4 * 2.0 * limit, 0.07) == -1.0     # backing: the other side of the servo
+
+
+def test_the_trim_does_not_step_the_steering_across_straight_ahead():
+    """Two cells trimmed opposite ways, each at its limit: crossing the middle moved the steering
+    by a quarter of its travel at once (2026-11-15)."""
+    core = AdaptiveCore()
+    core._iw_cells = {(1.0, 1.0): core.policy.iw_max, (1.0, -1.0): -core.policy.iw_max}
+    left, right = core._steer(0.0, 0.4, 0.4 * 0.005, 0.07), core._steer(0.0, 0.4, -0.4 * 0.005, 0.07)
+    assert abs(left - right) < 0.03
+    limit = core.turning.curvature_limit(core.model, 'left', 0.4)
+    trimmed = core._steer(0.0, 0.4, 0.4 * 0.6 * limit, 0.07)             # away from the middle it is all there
+    assert trimmed == pytest.approx((0.6 * limit + core.policy.iw_max) / core.prior_a0, abs=0.01)

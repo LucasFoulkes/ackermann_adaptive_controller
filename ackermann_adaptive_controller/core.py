@@ -1040,6 +1040,12 @@ class AdaptiveCore:
         kappa_req = cmd_w / v_eff
         kappa_max = self.turning.curvature_limit(self.model, self.turning.cell(kappa_req, v_eff), v_eff)
         kappa_des = clamp(kappa_req, -kappa_max, kappa_max)
+        # Asked for a tighter turn than this cell is believed to have: full lock, below. The limit
+        # times the model's gain is not the lock -- they are two estimates, and where they disagree
+        # the steering stopped short of it for good (2026-11-15: forward left, the slider held full
+        # for a minute, the steering never went past 0.74, so that cell's lock was never driven and
+        # its limit never checked).
+        beyond = abs(kappa_req) > BEYOND_LOCK * kappa_max
         # The trim compares today's yaw with the curvature commanded one
         # lateral dead time ago in the same cell -- the command that caused it.
         lag = self.lat_delay + p.tau_s
@@ -1061,7 +1067,11 @@ class AdaptiveCore:
         else:
             a0l = a0r = a0lr = a0rr = self.prior_a0
             a1 = a2 = 0.0
-        knet = kappa_des + self.iw - a1
+        # The trim fades out toward straight ahead: it is kept per cell, and two cells trimmed
+        # opposite ways (each at its limit) stepped the steering by a quarter of its travel every
+        # time the request crossed the middle (2026-11-15: 0.25 1/m at once, 89 such steps in 108 s).
+        fade = min(1.0, abs(kappa_des) / max(TRIM_FADE_FRAC * kappa_max, 1e-6))
+        knet = kappa_des + fade * self.iw - a1
         a0 = (a0l if knet >= 0.0 else a0r) if v_eff >= 0.0 else (a0lr if knet >= 0.0 else a0rr)
         span = a0 + a2 * v_eff * v_eff
         if abs(a0) > p.den_min and abs(span) > p.den_min:
@@ -1075,6 +1085,8 @@ class AdaptiveCore:
             if not self.steering_fault:
                 self.lat.inflate(P0)
             self.steering_fault = True
+        if beyond:
+            return sgn(kappa_req) * sgn(den)
         return clamp(knet / den, -1.0, 1.0)
 
     def _control(self, cmd_v, cmd_w, dt):

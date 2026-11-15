@@ -181,6 +181,8 @@ V_EFF_FLOOR_FRAC = 0.35  # yaw-rate -> curvature conversion speed floor, x v_op
 IW_MAX_FRAC = 0.10       # curvature trim authority, x prior full-lock curvature
 DEN_MIN_FRAC = 0.04      # steering gain below this x prior is a dead actuator
 SPAN_FLOOR = 0.25        # understeer may reduce the steering gain to this, not erase it
+BEYOND_LOCK = 1.05       # a turn asked this much tighter than the cell's limit gets full lock
+TRIM_FADE_FRAC = 0.25    # the curvature trim comes in over this x the cell's limit from straight ahead
 
 # -- full-lock turning limits ---------------------------------------------------
 LOCK_QS = 0.5            # |steering| from which a settled sample measures the lock. From half
