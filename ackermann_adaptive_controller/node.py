@@ -7,6 +7,8 @@
     in   /cmd_vel (Twist), /odom (Odometry, the rear axle's pose), /actuators/state (is the Pico there)
          /supply/throttle_limit (Float32, 0..1): the most throttle allowed now; whoever watches the
          battery says. Never heard: no limit.
+         /terrain/speed_limit (Float32, m/s): the most forward speed, from whoever looks at the ground
+         ahead (lukuma's terrain_guard). Never heard: none. Heard and then silent: a creep.
          /hand/steering, /hand/throttle (Float32, -1..1): what to send on while it is not following
     out  /actuators/steering/command, /actuators/throttle/command (Float32, -1..1)
          ~/following   (Bool, latched) is it driving on odometry
@@ -50,6 +52,8 @@ from .controller import MODES, Settings, Controller
 
 REPEAT_HZ = 10.0
 ODOM_TIMEOUT = 0.3          # [s] without an odometry sample: there is none
+AHEAD_TIMEOUT = 1.0         # [s] without a speed limit from whoever gave one: it is gone, creep
+CREEP = 0.25                # [m/s] forward, then
 HAND_TIMEOUT = 0.3          # [s] without a command on /hand/...: there is none to pass on
 PICO_TIMEOUT = 0.5          # [s] without the driver's state: no actuation
 
@@ -88,6 +92,7 @@ class ControllerNode(Node):
             ('odom_topic', '/odom'), ('cmd_vel_topic', '/cmd_vel'),
             ('steering_topic', '/actuators/steering/command'), ('throttle_topic', '/actuators/throttle/command'),
             ('throttle_limit_topic', '/supply/throttle_limit'),
+            ('speed_limit_topic', '/terrain/speed_limit'),
             ('hand_steering_topic', '/hand/steering'), ('hand_throttle_topic', '/hand/throttle'),
             ('odom_frame', 'odom'), ('base_frame', 'base_link'), ('odom_max_age', 0.5),
             ('motion_speed_limit', 0.6), ('motion_yaw_rate_limit', 1.5), ('cmd_vel_timeout', 0.5),
@@ -101,6 +106,7 @@ class ControllerNode(Node):
         self.cmd_timeout, self.state_file = float(p['cmd_vel_timeout']), str(p['state_file'])
         self.cmd, self.cmd_at, self.pico_at, self.odom_at = (0.0, 0.0), None, None, None
         self.out, self.following, self.tilt = (0.0, 0.0), None, (0.0, 0.0)
+        self.ahead, self.ahead_at = math.inf, None     # the most forward speed allowed, and when it was last said
         self.hand, self.hand_at = [0.0, 0.0], None      # steering and throttle to pass on, and when the last came
         self.load()
 
@@ -115,6 +121,7 @@ class ControllerNode(Node):
         self.create_subscription(Odometry, p['odom_topic'], self.on_odom, qos_profile_sensor_data)
         self.create_subscription(ActuatorState, '/actuators/state', self.on_pico, 10)
         self.create_subscription(Float32, p['throttle_limit_topic'], self.on_limit, 1)
+        self.create_subscription(Float32, p['speed_limit_topic'], self.on_speed_limit, 1)
         for i, name in enumerate(('hand_steering_topic', 'hand_throttle_topic')):
             self.create_subscription(Float32, p[name], lambda msg, i=i: self.on_hand(i, msg.data), 1)
         self.create_timer(1.0 / REPEAT_HZ, self.repeat)
@@ -145,6 +152,18 @@ class ControllerNode(Node):
         if math.isfinite(value):
             self.hand[i], self.hand_at = max(-1.0, min(1.0, value)), time.monotonic()
 
+    def on_speed_limit(self, msg):
+        if math.isfinite(msg.data):
+            self.ahead, self.ahead_at = max(0.0, msg.data), time.monotonic()
+
+    def held_back(self, v, w):
+        """The request, no faster forward than the ground ahead allows (the arc is kept). Backing is
+        not held: nothing looks behind, and backing out is how the car leaves what stopped it."""
+        if self.ahead_at is None or v <= 0.0:
+            return v, w
+        limit = self.ahead if self.fresh(self.ahead_at, AHEAD_TIMEOUT) else CREEP
+        return (v, w) if v <= limit else (limit, w * limit / v)
+
     def fresh(self, since, timeout):
         return since is not None and time.monotonic() - since < timeout
 
@@ -156,6 +175,7 @@ class ControllerNode(Node):
         cmd_v, cmd_w = self.cmd if self.fresh(self.cmd_at, self.cmd_timeout) else (0.0, 0.0)
         if not self.fresh(self.pico_at, PICO_TIMEOUT):
             cmd_v = cmd_w = 0.0                     # nothing would arrive: do not wind up a start
+        cmd_v, cmd_w = self.held_back(cmd_v, cmd_w)
         pose, t = msg.pose.pose, msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         q = pose.orientation
         # How the car is tilted, for the log only (the controller has no term for a slope): the nose
