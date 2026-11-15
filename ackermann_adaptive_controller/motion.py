@@ -40,14 +40,3 @@ class TwistEstimator:
         if not finite(v, psidot):
             return None
         return dt, v, psidot
-
-
-def forward_axis(qx, qy, qz, qw):
-    """Body +x (REP-103 forward) in the odometry frame, from a quaternion.
-
-    Its z component is -sin(pitch): positive REP-103 pitch (about +y) puts
-    the nose down, and gravity then pushes the car forward by
-    g * sin(pitch) = -g * fwd_z."""
-    return (1.0 - 2.0 * (qy * qy + qz * qz),
-            2.0 * (qx * qy + qz * qw),
-            2.0 * (qx * qz - qy * qw))

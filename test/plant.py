@@ -186,20 +186,15 @@ def settle_sense(core, plant, dt=0.1, seconds=3.0):
 
 def drive(core, plant, cmd, seconds, t0=0.0, dt=0.1, substeps=5):
     """Closed-loop run. ``cmd`` is a callable t -> (v_star, omega_star).
-    The core takes the grade from the reported attitude (``fwd``)."""
+    """
     t = t0
     out = None
     n = int(seconds / dt)
     for _ in range(n):
         cv, cw = cmd(t - t0)
-        x, y, z, psi, fwd = plant.observe3()
-        if plant.stamped:
-            core.external_history = True
-            out = core.step(t - plant.odom_latency, x, y, psi, cv, cw, z=z, fwd=fwd,
-                            latency=plant.odom_latency)     # as the node measures it
-            core.record_command(t, out.steer, out.drive)
-        else:
-            out = core.step(t, x, y, psi, cv, cw, z=z, fwd=fwd)
+        x, y, psi = plant.observe()
+        # stamped: the pose carries the time it was true, `odom_latency` before it arrives
+        out = core.step(t - plant.odom_latency if plant.stamped else t, x, y, psi, cv, cw)
         # The Pico holds the command between odometry samples.
         for _ in range(substeps):
             plant.step(out.steer, out.drive, dt / substeps)

@@ -410,9 +410,6 @@ class SimpleCore:
     # measured the same way (from that stamp to the effect showing in the odometry), so the age
     # of the odometry is part of it and needs no separate handling.
 
-    def record_command(self, *_):
-        """Nothing: the core keeps its own outputs (the adaptive core's callers tell it what was sent)."""
-
     def sent(self, stamp):
         """(steer, throttle) in force at `stamp`."""
         for t, steer, throttle in reversed(self.commands):
@@ -422,7 +419,7 @@ class SimpleCore:
 
     # -- one odometry sample in, one command out -------------------------------------------
 
-    def step(self, t, x, y, psi, cmd_v, cmd_w, **_):
+    def step(self, t, x, y, psi, cmd_v, cmd_w):
         ok = all(math.isfinite(n) for n in (t, x, y, psi))
         sample = self.twist.update(t, x, y, psi) if ok else None
         if sample is None or sample[0] > 0.5:    # the first pose, a bad one, or a gap: stand, start again
