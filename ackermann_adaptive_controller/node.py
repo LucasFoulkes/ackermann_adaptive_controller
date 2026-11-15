@@ -2,7 +2,7 @@
 # Use of this source code is governed by an MIT-style license that can be found
 # in the LICENSE file or at https://opensource.org/licenses/MIT.
 
-"""The controller on the robot: /cmd_vel and /odom in, steering and throttle out (simple.py).
+"""The controller on the robot: /cmd_vel and /odom in, steering and throttle out (controller.py).
 
     in   /cmd_vel (Twist), /odom (Odometry, the rear axle's pose), /actuators/state (is the Pico there)
          /supply/throttle_limit (Float32, 0..1): the most throttle allowed now; whoever watches the
@@ -18,7 +18,7 @@ are repeated at 10 Hz so the driver's input timeout does not run out between sam
 request is older than cmd_vel_timeout or the Pico's driver has gone quiet.
 
 Without odometry it can believe (none for 0.3 s, none that checks out: input_health.py, or one that
-jumps: simple.py) it does not drive: ~/following goes false. The Pico's driver takes commands from
+jumps: controller.py) it does not drive: ~/following goes false. The Pico's driver takes commands from
 one sender only (two publishers on an actuator topic and it stops, which is right), so this node
 stays that sender: while it is not following it passes on, untouched, what comes in on /hand/steering
 and /hand/throttle (lukuma's hand_drive decides what; this node knows nothing about it), and sends
@@ -46,7 +46,7 @@ from rclpy.signals import SignalHandlerOptions
 from std_msgs.msg import Bool, Float32, Float64MultiArray, MultiArrayDimension
 
 from .input_health import OdomHealth
-from .simple import MODES, Settings, SimpleCore
+from .controller import MODES, Settings, Controller
 
 REPEAT_HZ = 10.0
 ODOM_TIMEOUT = 0.3          # [s] without an odometry sample: there is none
@@ -80,7 +80,7 @@ def write_atomic(path, state):
             os.unlink(tmp)
 
 
-class SimpleController(Node):
+class ControllerNode(Node):
     def __init__(self):
         super().__init__('ackermann_adaptive_controller')
         defaults = Settings()
@@ -91,11 +91,11 @@ class SimpleController(Node):
             ('hand_steering_topic', '/hand/steering'), ('hand_throttle_topic', '/hand/throttle'),
             ('odom_frame', 'odom'), ('base_frame', 'base_link'), ('odom_max_age', 0.5),
             ('motion_speed_limit', 0.6), ('motion_yaw_rate_limit', 1.5), ('cmd_vel_timeout', 0.5),
-            ('state_file', os.path.expanduser('~/.ros/simple_controller.yaml')), ('save_period', 30.0),
+            ('state_file', os.path.expanduser('~/.ros/controller.yaml')), ('save_period', 30.0),
             *[(f.name, getattr(defaults, f.name)) for f in fields(Settings)],
         ])
         p = {d.name: d.value for d in declared}
-        self.core = SimpleCore(Settings(**{f.name: float(p[f.name]) for f in fields(Settings)}))
+        self.core = Controller(Settings(**{f.name: float(p[f.name]) for f in fields(Settings)}))
         self.health = OdomHealth(float(p['odom_max_age']), str(p['odom_frame']), str(p['base_frame']))
         self.speed_limit, self.yaw_limit = float(p['motion_speed_limit']), float(p['motion_yaw_rate_limit'])
         self.cmd_timeout, self.state_file = float(p['cmd_vel_timeout']), str(p['state_file'])
@@ -253,7 +253,7 @@ def main(args=None):
     rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, signal.default_int_handler)
-    node = SimpleController()
+    node = ControllerNode()
     try:
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):

@@ -2,7 +2,7 @@
 # Use of this source code is governed by an MIT-style license that can be found
 # in the LICENSE file or at https://opensource.org/licenses/MIT.
 
-"""The simple core: a speed request in, steering and throttle out, the car learned on the way.
+"""The controller: a speed request in, steering and throttle out, the car learned on the way.
 
 Two ideas, one for each actuator.
 
@@ -43,7 +43,7 @@ throttle and keeps to it. One rule is here for the motor's sake: a car that does
 most it is given is let go.
 
 Per direction because a car backing up is a different car. Nothing here does I/O: the node
-(simple_node.py) feeds poses and requests in and sends what comes out; the tests drive the same
+(node.py) feeds poses and requests in and sends what comes out; the tests drive the same
 object against a numerical car.
 """
 import math
@@ -362,6 +362,10 @@ class Latch:
             return True
         return False
 
+    def stopped(self):
+        """Told from outside that the car stands (the direction it last rolled is kept)."""
+        self.rolling, self.count, self.slow_since = False, 0, None
+
 
 class Way:
     """One direction of travel, as the throttle knows it. Zero is 'not known yet': the resistance
@@ -375,7 +379,7 @@ class Way:
         return self.resistance > 0.0
 
 
-class SimpleCore:
+class Controller:
     def __init__(self, settings=None):
         self.set = settings or Settings()
         self.ways = {1: Way(self.set.b), -1: Way(self.set.b)}
@@ -552,8 +556,15 @@ class SimpleCore:
         if not want:
             self.mode, self.start_t = 'stop', None
             return 0.0
-        # Off: rolling the wrong way (at zero this car brakes itself), letting go of something that
-        # does not move, or allowed no throttle at all.
+        # Asked the other way while rolling: off (at zero this car brakes itself) until it is as good
+        # as standing, and then it stands: the latch's own wait for rest is to tell a stop from a slow
+        # stretch, and here the throttle is off and nothing else is wanted. (2026-11-15: a change of
+        # direction took 0.8-1.0 s, a third of it waiting at rest for that.)
+        if rolling and self.latch.dir != want and abs(self.v) < REST:
+            self.latch.stopped()
+            rolling = False
+        # Off: still rolling the wrong way, letting go of something that does not move, or allowed
+        # no throttle at all.
         if (rolling and self.latch.dir != want) or t < self.rest_until or self.most() <= 0.0:
             self.mode, self.start_t, self.at_most_since = 'coast', None, None
             return 0.0

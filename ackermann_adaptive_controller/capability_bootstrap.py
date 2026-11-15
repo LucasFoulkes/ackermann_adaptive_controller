@@ -5,7 +5,7 @@ from pathlib import Path
 
 import yaml
 
-from .simple import Settings, SimpleCore
+from .controller import Settings, Controller
 
 PLANNER_MARGIN = 1.2        # the planner's arcs are this much wider than the car's tightest
 
@@ -15,8 +15,8 @@ def turning_limits(parameters):
     from its guess where there is none that loads; and those times `radius_push_margin` for the
     planner."""
     settings = Settings(**{f.name: float(parameters[f.name]) for f in fields(Settings) if f.name in parameters})
-    core, source = SimpleCore(settings), 'controller_prior'
-    path = Path(parameters.get('state_file', str(Path.home() / '.ros/simple_controller.yaml'))).expanduser()
+    core, source = Controller(settings), 'controller_prior'
+    path = Path(parameters.get('state_file', str(Path.home() / '.ros/controller.yaml'))).expanduser()
     try:
         if core.load(yaml.safe_load(path.read_text())):
             source = 'saved_controller_model'

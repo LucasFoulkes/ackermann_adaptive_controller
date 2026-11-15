@@ -2,7 +2,7 @@ import yaml
 import pytest
 from types import SimpleNamespace as NS
 from ackermann_adaptive_controller.capability_bootstrap import turning_limits
-from ackermann_adaptive_controller.simple import Settings, SimpleCore
+from ackermann_adaptive_controller.controller import Settings, Controller
 from ackermann_adaptive_controller.nav2_capability import TurningCapability
 
 
@@ -15,7 +15,7 @@ def test_without_a_saved_state_the_limits_are_the_controllers_guess(tmp_path):
 
 
 def test_with_a_saved_state_the_limits_are_what_was_learned(tmp_path):
-    core = SimpleCore(Settings())
+    core = Controller(Settings())
     for _ in range(40):
         for steer in (-1.0, -0.5, 0.0, 0.5, 1.0):
             core.curves[1].learn(steer, (1.25 if steer > 0 else 1.0) * steer)

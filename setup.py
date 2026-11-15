@@ -26,7 +26,7 @@ setup(
     entry_points={
         'console_scripts': [
             'nav2_capability_bridge = ackermann_adaptive_controller.nav2_capability_bridge:main',
-            'simple_controller = ackermann_adaptive_controller.simple_node:main',
+            'controller = ackermann_adaptive_controller.node:main',
         ],
     },
 )

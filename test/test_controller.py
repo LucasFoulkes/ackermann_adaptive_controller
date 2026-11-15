@@ -1,4 +1,4 @@
-"""The simple core against the numerical car (plant.py): what it must do, whatever is inside."""
+"""The controller against the numerical car (plant.py): what it must do, whatever is inside."""
 import math
 
 import pytest
@@ -8,7 +8,7 @@ import gzip
 import os
 import random
 
-from ackermann_adaptive_controller.simple import BINS, Curve, Settings, SimpleCore
+from ackermann_adaptive_controller.controller import BINS, Curve, Settings, Controller
 from plant import RobotPlant, drive
 
 
@@ -54,7 +54,7 @@ def weave(s):
 def test_a_car_never_driven_is_started_from_zero_throttle_and_known_after_one_start():
     """No state, no figure for this car: the throttle rises from nothing until it moves, and what
     that took is where the next start begins."""
-    core, plant = SimpleCore(), car(odom_latency=0.1, stamped=True)
+    core, plant = Controller(), car(odom_latency=0.1, stamped=True)
     assert core.ways[1].breakaway == 0.0 and not core.ways[1].rolled
     assert core.state()['throttle']['forward']['resistance'] == 0.0
     t, v, outs = run(core, plant, (0.4, 0.0), 6.0, 0.1)
@@ -66,7 +66,7 @@ def test_a_car_never_driven_is_started_from_zero_throttle_and_known_after_one_st
     t, _, _ = run(core, plant, (0.0, 0.0), 2.0, t)
     t, v, _ = run(core, plant, (0.4, 0.0), 3.0, t)
     assert next(i for i, s in enumerate(v) if s > 0.05) < first       # the second start is quicker
-    assert SimpleCore().load(core.state())                            # half known, and it saves and loads
+    assert Controller().load(core.state())                            # half known, and it saves and loads
 
 
 # -- throttle ------------------------------------------------------------------------------
@@ -74,7 +74,7 @@ def test_a_car_never_driven_is_started_from_zero_throttle_and_known_after_one_st
 @pytest.mark.parametrize('latency', [0.0, 0.1])
 def test_it_holds_the_speed_asked_both_ways_from_its_first_drive(latency):
     """No training lap: the resistance is found within the first seconds of rolling."""
-    core, plant = SimpleCore(), car(odom_latency=latency, stamped=bool(latency))
+    core, plant = Controller(), car(odom_latency=latency, stamped=bool(latency))
     t = 0.1
     for asked in (0.4, -0.35, 0.25, 0.5):
         t, v, outs = run(core, plant, (asked, 0.0), 8.0, t)
@@ -85,7 +85,7 @@ def test_it_holds_the_speed_asked_both_ways_from_its_first_drive(latency):
 
 
 def test_it_learns_what_the_car_takes_to_roll_and_to_start():
-    core, plant = SimpleCore(), car(odom_latency=0.1, stamped=True)    # the odometry as late as the robot's
+    core, plant = Controller(), car(odom_latency=0.1, stamped=True)    # the odometry as late as the robot's
     stop_go(core, plant, 0.1, (0.3, 0.5, -0.3, 0.4, 0.25, 0.5, -0.4, 0.35))
     for way in core.ways.values():
         assert way.resistance == pytest.approx(0.9 / 4.5, abs=0.04)   # the car's 0.9 m/s^2 of friction on 4.5 a unit
@@ -96,7 +96,7 @@ def test_it_learns_what_the_car_takes_to_roll_and_to_start():
 def test_how_strongly_the_car_answers_is_learned_from_speeding_up_and_slowing_down(prior):
     """Two minutes of changing speed, the odometry 0.1 s late as on the robot (the delay setting
     counts it in). From a guess twice too high or half too low."""
-    core, plant = SimpleCore(Settings(b=prior)), car(odom_latency=0.1, stamped=True)
+    core, plant = Controller(Settings(b=prior)), car(odom_latency=0.1, stamped=True)
     t = 0.1
     for _ in range(4):
         for asked in (0.3, 0.5, 0.25, 0.45, 0.0, -0.3, -0.5, -0.25, 0.0):
@@ -113,7 +113,7 @@ def test_a_start_does_not_step_and_does_not_run_away(static):
     past the request. Where breaking away takes twice what rolling does, the push that frees the car
     is still on for as long as seeing it move takes (the odometry's lateness and one sample): that
     much speed, about 0.2 m/s on this car, no controller can take back; it must not be more."""
-    core, plant = SimpleCore(), car(static=static, odom_latency=0.09, stamped=True)
+    core, plant = Controller(), car(static=static, odom_latency=0.09, stamped=True)
     t = stop_go(core, plant, 0.1, (0.4, -0.38, 0.4, -0.38))
     for asked in (0.4, -0.38, 0.25, 0.4, -0.3):
         t, v, outs = run(core, plant, (asked, 0.0), 5.0, t)
@@ -128,7 +128,7 @@ def test_a_start_does_not_step_and_does_not_run_away(static):
 def test_ground_that_takes_more_is_followed_within_a_second_or_two():
     """A carpet edge: the friction doubles under the rolling car. Nothing is told apart: the one
     resistance rises and the speed comes back."""
-    core, plant = SimpleCore(), car()
+    core, plant = Controller(), car()
     t, _, _ = run(core, plant, (0.4, 0.0), 8.0, 0.1)
     plant.kinetic = 1.8
     t, v, _ = run(core, plant, (0.4, 0.0), 4.0, t)
@@ -138,10 +138,13 @@ def test_ground_that_takes_more_is_followed_within_a_second_or_two():
 
 
 def test_a_change_of_direction_comes_to_rest_first():
-    core, plant = SimpleCore(), car()
+    core, plant = Controller(), car()
     t, _, _ = run(core, plant, (0.4, 0.0), 6.0, 0.1)
     t, v, outs = run(core, plant, (-0.35, 0.0), 6.0, t)
     assert all(o.drive >= 0.0 or s < 0.03 for o, s in zip(outs, v))   # never reverse throttle while rolling forward
+    stood = next(i for i, s in enumerate(v) if s < 0.03)
+    pushed = next(i for i, o in enumerate(outs) if o.drive < 0.0)
+    assert pushed - stood <= 2                                        # and no waiting once it stands (0.1 s steps)
     assert mean(v[-20:]) == pytest.approx(-0.35, abs=0.03)
 
 
@@ -149,7 +152,7 @@ def test_taking_the_request_back_slows_the_car_without_switching_the_throttle_of
     """2026-11-15: a net under the throttle compared the speed with the request of the instant, and
     cut the throttle every time the slider came down. (The net is gone: above the speed asked the
     throttle goes to zero by itself.)"""
-    core, plant = SimpleCore(), car()
+    core, plant = Controller(), car()
     t, _, _ = run(core, plant, (0.5, 0.0), 6.0, 0.1)
     t, v, outs = run(core, plant, (0.15, 0.0), 4.0, t)
     assert all(o.drive > 0.0 for o in outs)
@@ -159,7 +162,7 @@ def test_taking_the_request_back_slows_the_car_without_switching_the_throttle_of
 def test_a_held_car_gets_more_throttle_up_to_the_ceiling_then_is_let_go_and_tried_again():
     """Held against something, a motor pulls its stall current for as long as it is asked: a second
     and a half at the most it is given, then off for two, then again from below."""
-    core, plant = SimpleCore(Settings(max_throttle=0.5)), car(static=99.0)
+    core, plant = Controller(Settings(max_throttle=0.5)), car(static=99.0)
     t, v, outs = run(core, plant, (0.4, 0.0), 12.0, 0.1)
     drives = [o.drive for o in outs]
     assert max(abs(s) for s in v) == 0.0 and max(drives) == pytest.approx(0.5)
@@ -176,7 +179,7 @@ def test_a_limit_on_the_throttle_is_kept_to_but_never_under_what_starting_takes(
     """Whoever watches the battery hands the core a limit. It keeps to it; at zero it sends none; and
     a limit under what starting takes is taken as that, because less only makes the car stand and hum
     (2026-11-15: left with 0.11 where rolling took 0.25)."""
-    core, plant = SimpleCore(), car()
+    core, plant = Controller(), car()
     t, _, _ = run(core, plant, (0.4, 0.0), 6.0, 0.1)
     easy = plant.kinetic
     plant.kinetic = 3.0                                               # climbing something: far more throttle
@@ -195,7 +198,7 @@ def test_a_limit_on_the_throttle_is_kept_to_but_never_under_what_starting_takes(
 
 
 def test_bad_inputs_and_gaps_stop_it():
-    core, plant = SimpleCore(), car()
+    core, plant = Controller(), car()
     t, _, _ = run(core, plant, (0.4, 0.0), 4.0, 0.1)
     assert core.step(t + 0.1, float('nan'), 0.0, 0.0, 0.4, 0.0).drive == 0.0
     x, y, psi = plant.observe()
@@ -210,7 +213,7 @@ def test_bad_inputs_and_gaps_stop_it():
 def test_the_delays_are_found_from_driving(extra):
     """A car whose throttle answers `extra` later than another's, the odometry 0.1 s late: within a
     minute of driving with the sliders moving the controller has both delays, from the same guess."""
-    core, plant = SimpleCore(), car(odom_latency=0.1, stamped=True, delay=extra)
+    core, plant = Controller(), car(odom_latency=0.1, stamped=True, delay=extra)
     t = 0.1
     for asked in (0.3, 0.5, 0.25, 0.45, 0.0, -0.3, -0.5, -0.25, 0.0) * 2:
         t, _, _ = run(core, plant, lambda s, a=asked: (a, a * 1.2 * math.sin(1.5 * s)), 3.0, t)
@@ -234,7 +237,7 @@ def real_drive():
 def test_a_real_drive_with_odometry_that_jumps_does_not_unlearn_the_car():
     """On the robot that day everything learned was lost to those ten seconds: b at its floor of 3,
     the delay at 0.33 s, the middle of the steering curve at -1 1/m, and the car drove in steps."""
-    core, before = SimpleCore(), None
+    core, before = Controller(), None
     for t, v, w, steer, drive in real_drive():
         core.watch(t, v, w, steer, drive)
         if before is None and t >= 418.0:
@@ -246,7 +249,7 @@ def test_a_real_drive_with_odometry_that_jumps_does_not_unlearn_the_car():
 
 
 def learned_car():
-    core, plant = SimpleCore(), car(odom_latency=0.1, stamped=True)
+    core, plant = Controller(), car(odom_latency=0.1, stamped=True)
     t = 0.1
     for _ in range(3):
         for asked in (0.3, 0.5, 0.25, 0.45, 0.0, -0.3, -0.5, -0.25, 0.0):
@@ -286,10 +289,10 @@ def test_a_car_believed_far_stronger_than_it_is_is_driven_gently_and_comes_back(
 def test_the_real_drive_believed_whole_still_ends_with_a_model_that_was_good(monkeypatch):
     """The second line: with the check on impossible samples switched off, so that every one of
     those ten seconds is learned from, what is kept (and saved) is still a model from before them."""
-    import ackermann_adaptive_controller.simple as simple
-    monkeypatch.setattr(simple, 'JOLT', 1e9)
-    monkeypatch.setattr(simple, 'SPIN', 1e9)
-    core = SimpleCore()
+    import ackermann_adaptive_controller.controller as controller
+    monkeypatch.setattr(controller, 'JOLT', 1e9)
+    monkeypatch.setattr(controller, 'SPIN', 1e9)
+    core = Controller()
     for t, v, w, steer, drive in real_drive():
         core.watch(t, v, w, steer, drive)
     saved = core.state()
@@ -299,7 +302,7 @@ def test_the_real_drive_believed_whole_still_ends_with_a_model_that_was_good(mon
 def test_odometry_that_jumps_is_not_driven_on_nor_learned_from_until_it_is_quiet():
     """While it jumps the core does not drive (it says so, and sends nothing); what was learned stays
     as it was; a second after the last jump the odometry is believed again."""
-    core, plant = SimpleCore(), car()
+    core, plant = Controller(), car()
     t, _, _ = run(core, plant, (0.4, 0.0), 5.0, 0.1)
     learned = (core.ways[1].b, core.ways[1].resistance)
     x, y, psi = plant.observe()
@@ -319,7 +322,7 @@ def test_odometry_that_jumps_is_not_driven_on_nor_learned_from_until_it_is_quiet
 
 
 def test_a_car_moved_by_hand_teaches_the_steering_nothing():
-    core = SimpleCore()
+    core = Controller()
     for i in range(200):                                              # carried in a curve, the throttle off
         core.watch(i / 15.0, 0.8, -0.8, 0.0, 0.0)
     assert sum(core.curves[1].n) == 0.0
@@ -329,7 +332,7 @@ def test_a_car_moved_by_hand_teaches_the_steering_nothing():
 
 def test_the_curve_is_learned_per_side_and_per_direction_and_its_ends_are_the_locks():
     """A car that turns less to the right, and less again backing up."""
-    core, plant = SimpleCore(), car(a0_right=1.0, rev_gain_scale=0.8)
+    core, plant = Controller(), car(a0_right=1.0, rev_gain_scale=0.8)
     plant.a1 = plant.a2 = 0.0
     run(core, plant, weave, 160.0, 0.1)
     radii, measured = core.radii()
@@ -342,7 +345,7 @@ def test_the_curve_is_learned_per_side_and_per_direction_and_its_ends_are_the_lo
 
 
 def test_it_then_drives_the_curvature_asked():
-    core, plant = SimpleCore(), car(a0_right=1.0)
+    core, plant = Controller(), car(a0_right=1.0)
     plant.a1, plant.a2 = 0.04, 0.0                                    # and not quite straight at zero
     t, _, _ = run(core, plant, weave, 160.0, 0.1)
     for curvature in (0.6, -0.6, 0.0, 1.0):
@@ -352,7 +355,7 @@ def test_it_then_drives_the_curvature_asked():
 
 
 def test_more_than_the_car_has_is_full_lock():
-    core, plant = SimpleCore(), car()
+    core, plant = Controller(), car()
     t, _, outs = run(core, plant, (0.4, 0.4 * 9.0), 3.0, 0.1)
     assert outs[-1].steer == pytest.approx(1.0)
     t, _, outs = run(core, plant, (0.4, -0.4 * 9.0), 3.0, t)
@@ -414,7 +417,7 @@ def test_steering_curves_that_have_gone_wrong_are_given_up_for_the_last_good_one
     being carried taught it on 2026-11-15, and a delay of half a second): within some seconds of
     driving it is seen to predict the turning worse than the kept curves, and they are taken back.
     What is saved meanwhile is the kept steering."""
-    core, plant = SimpleCore(), car(a0_right=1.0)
+    core, plant = Controller(), car(a0_right=1.0)
     t, _, _ = run(core, plant, weave, 120.0, 0.1)
     good, good_delay = list(core.kept_steering[1].k), core.kept_steering['delay']
     assert good[-1] == pytest.approx(1.3, rel=0.12) and good[0] == pytest.approx(-1.0, rel=0.12)
@@ -434,7 +437,7 @@ def test_steering_curves_that_have_gone_wrong_are_given_up_for_the_last_good_one
 def test_a_car_whose_steering_really_changed_is_learned_again_and_then_kept():
     """Not everything new is wrong: the linkage slips and the car turns a third less. The curves in
     use follow, predict better than the kept ones, and after a while are the kept ones."""
-    core, plant = SimpleCore(), car()
+    core, plant = Controller(), car()
     t, _, _ = run(core, plant, weave, 120.0, 0.1)
     assert core.kept_steering[1].at(1.0) == pytest.approx(1.3, rel=0.12)
     plant.a0 *= 0.67
@@ -446,18 +449,18 @@ def test_a_car_whose_steering_really_changed_is_learned_again_and_then_kept():
 
 
 def test_what_it_learned_survives_a_restart_and_a_damaged_file_does_not_load():
-    core, plant = SimpleCore(), car(a0_right=1.0)
+    core, plant = Controller(), car(a0_right=1.0)
     run(core, plant, weave, 60.0, 0.1)
-    again = SimpleCore()
+    again = Controller()
     assert again.load(core.state())
     assert again.ways[1].resistance == core.ways[1].resistance and again.curves[-1].k == core.kept_steering[-1].k
     bad = core.state()
     bad['steering']['forward']['seen'][3] = float('nan')
-    assert not SimpleCore().load(bad) and not SimpleCore().load({'version': 9}) and not SimpleCore().load(None)
+    assert not Controller().load(bad) and not Controller().load({'version': 9}) and not Controller().load(None)
     assert len(core.state()['steering']['reverse']['taught']) == BINS
     short = core.state()
     short['steering']['forward']['seen'] = short['steering']['forward']['seen'][:9]
-    assert not SimpleCore().load(short)
+    assert not Controller().load(short)
 
 
 # -- without odometry --------------------------------------------------------------------------
@@ -466,7 +469,7 @@ def test_what_it_learned_survives_a_restart_and_a_damaged_file_does_not_load():
 def test_odometry_that_comes_back_is_driven_on_again():
     """A gap: the core says it is not following and sends nothing; the car, driven by hand meanwhile
     or not, is picked up again as it is when the odometry is back."""
-    core, plant = SimpleCore(), car()
+    core, plant = Controller(), car()
     t, _, _ = run(core, plant, (0.4, 0.0), 5.0, 0.1)
     assert core.following
     for _ in range(100):                                              # two seconds without: someone else drives
