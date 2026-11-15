@@ -7,6 +7,7 @@
     in   /cmd_vel (Twist), /odom (Odometry, the rear axle's pose), /actuators/state (is the Pico there)
          /supply/throttle_limit (Float32, 0..1): the most throttle allowed now; whoever watches the
          battery says. Never heard: no limit.
+         /hand/steering, /hand/throttle (Float32, -1..1): what to send on while it is not following
     out  /actuators/steering/command, /actuators/throttle/command (Float32, -1..1)
          ~/following   (Bool, latched) is it driving on odometry
          ~/debug       one row per odometry sample, its field names in the layout
@@ -17,9 +18,11 @@ are repeated at 10 Hz so the driver's input timeout does not run out between sam
 request is older than cmd_vel_timeout or the Pico's driver has gone quiet.
 
 Without odometry it can believe (none for 0.3 s, none that checks out: input_health.py, or one that
-jumps: simple.py) it does not drive: ~/following goes false and nothing more is sent to the
-actuators, so that something else may (lukuma's hand_drive) or, if nothing does, the driver's own
-timeout stops the car.
+jumps: simple.py) it does not drive: ~/following goes false. The Pico's driver takes commands from
+one sender only (two publishers on an actuator topic and it stops, which is right), so this node
+stays that sender: while it is not following it passes on, untouched, what comes in on /hand/steering
+and /hand/throttle (lukuma's hand_drive decides what; this node knows nothing about it), and sends
+nothing when nothing fresh comes in there: the driver's own timeout then stops the car.
 
 What it has learned is saved to `state_file` every `save_period` seconds and at shutdown, and loaded
 at the start.
@@ -47,6 +50,7 @@ from .simple import MODES, Settings, SimpleCore
 
 REPEAT_HZ = 10.0
 ODOM_TIMEOUT = 0.3          # [s] without an odometry sample: there is none
+HAND_TIMEOUT = 0.3          # [s] without a command on /hand/...: there is none to pass on
 PICO_TIMEOUT = 0.5          # [s] without the driver's state: no actuation
 
 
@@ -84,6 +88,7 @@ class SimpleController(Node):
             ('odom_topic', '/odom'), ('cmd_vel_topic', '/cmd_vel'),
             ('steering_topic', '/actuators/steering/command'), ('throttle_topic', '/actuators/throttle/command'),
             ('throttle_limit_topic', '/supply/throttle_limit'),
+            ('hand_steering_topic', '/hand/steering'), ('hand_throttle_topic', '/hand/throttle'),
             ('odom_frame', 'odom'), ('base_frame', 'base_link'), ('odom_max_age', 0.5),
             ('motion_speed_limit', 0.6), ('motion_yaw_rate_limit', 1.5), ('cmd_vel_timeout', 0.5),
             ('state_file', os.path.expanduser('~/.ros/simple_controller.yaml')), ('save_period', 30.0),
@@ -96,6 +101,7 @@ class SimpleController(Node):
         self.cmd_timeout, self.state_file = float(p['cmd_vel_timeout']), str(p['state_file'])
         self.cmd, self.cmd_at, self.pico_at, self.odom_at = (0.0, 0.0), None, None, None
         self.out, self.following, self.tilt = (0.0, 0.0), None, (0.0, 0.0)
+        self.hand, self.hand_at = [0.0, 0.0], None      # steering and throttle to pass on, and when the last came
         self.load()
 
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
@@ -109,6 +115,8 @@ class SimpleController(Node):
         self.create_subscription(Odometry, p['odom_topic'], self.on_odom, qos_profile_sensor_data)
         self.create_subscription(ActuatorState, '/actuators/state', self.on_pico, 10)
         self.create_subscription(Float32, p['throttle_limit_topic'], self.on_limit, 1)
+        for i, name in enumerate(('hand_steering_topic', 'hand_throttle_topic')):
+            self.create_subscription(Float32, p[name], lambda msg, i=i: self.on_hand(i, msg.data), 1)
         self.create_timer(1.0 / REPEAT_HZ, self.repeat)
         self.create_timer(1.0, self.publish_capability)
         self.create_timer(float(p['save_period']), self.save)
@@ -132,6 +140,10 @@ class SimpleController(Node):
     def on_limit(self, msg):
         if math.isfinite(msg.data):
             self.core.limit = min(1.0, max(0.0, msg.data))
+
+    def on_hand(self, i, value):
+        if math.isfinite(value):
+            self.hand[i], self.hand_at = max(-1.0, min(1.0, value)), time.monotonic()
 
     def fresh(self, since, timeout):
         return since is not None and time.monotonic() - since < timeout
@@ -162,11 +174,11 @@ class SimpleController(Node):
     # -- out -----------------------------------------------------------------------------
 
     def follow(self, following):
-        """Say whether this node is driving the car. When it is not, it sends the actuators nothing."""
+        """Say whether this node is driving the car. When it is not, it only passes on (repeat)."""
         if following != self.following:
             if self.following is not None:
                 self.get_logger().warning('driving on odometry again' if following
-                                          else 'no odometry to drive on: sending nothing')
+                                          else 'no odometry to drive on: passing on what comes by hand, if anything')
             self.following = following
             self.pub_following.publish(Bool(data=following))
 
@@ -175,10 +187,14 @@ class SimpleController(Node):
         self.pub_drive.publish(Float32(data=self.out[1]))
 
     def repeat(self):
-        """Keep the driver fed between odometry samples; notice when the samples stop."""
+        """Keep the driver fed between odometry samples; notice when the samples stop; and while not
+        following, pass on what comes by hand."""
         if not self.fresh(self.odom_at, ODOM_TIMEOUT):
-            return self.follow(False)
+            self.follow(False)
         if not self.following:
+            if self.fresh(self.hand_at, HAND_TIMEOUT):
+                self.out = (self.hand[0], self.hand[1])
+                self.publish()
             return
         if not self.fresh(self.cmd_at, self.cmd_timeout) or not self.fresh(self.pico_at, PICO_TIMEOUT):
             self.out = (0.0, 0.0)
