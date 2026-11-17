@@ -55,6 +55,7 @@ ODOM_TIMEOUT = 0.3          # [s] without an odometry sample: there is none
 AHEAD_TIMEOUT = 1.0         # [s] without a speed limit from whoever gave one: it is gone, creep
 CREEP = 0.25                # [m/s] forward, then
 HAND_TIMEOUT = 0.3          # [s] without a command on /hand/...: there is none to pass on
+LATE = 0.25                 # [s] a pose older than this when it arrives is driven on, and not learned from (on time: 0.05-0.15)
 PICO_TIMEOUT = 0.5          # [s] without the driver's state: no actuation
 
 
@@ -181,6 +182,7 @@ class ControllerNode(Node):
         # How the car is tilted, for the log only (the controller has no term for a slope): the nose
         # up by `climb` (the sine of the angle), leaning by `lean`.
         self.tilt = (2.0 * (q.x * q.z - q.y * q.w), 2.0 * (q.y * q.z + q.x * q.w))
+        self.core.late = now - t > LATE
         out = self.core.step(t, pose.position.x, pose.position.y, yaw_from_quat(q), cmd_v, cmd_w)
         self.follow(self.core.following)
         if self.following:

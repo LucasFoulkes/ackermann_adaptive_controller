@@ -394,6 +394,7 @@ class Controller:
 
         self.twist, self.trust, self.latch = TwistEstimator(), Trust(), Latch()
         self.jumping = False
+        self.late = False               # set by the node: this sample reached it long after it was taken
         self.commands = deque(maxlen=256)       # (stamp, steer, throttle) as sent
         self.recent = deque(maxlen=3)           # (stamp, v, w): for the acceleration around the middle one
         self.t = None
@@ -464,9 +465,15 @@ class Controller:
         if verdict == 'ok':
             if self.latch.update(t, v):
                 self.speed = abs(v)
-            self._learn_delays(t)
-            self._observe(t, h)
-            self._learn_steering(t)
+            # A sample that came late says what the car did, but not what a command did to it: the
+            # commands since were sent without it. 2026-11-16: the Pi overloaded, poses 0.4-0.7 s late,
+            # and from them the delay was learned as 0.33 s and b fell to its floor; with those the
+            # speed loop swung between no throttle and 0.5 (0 to 0.9 m/s at 0.2 asked) for the rest of
+            # the day, on-time poses or not.
+            if not self.late:
+                self._learn_delays(t)
+                self._observe(t, h)
+                self._learn_steering(t)
         return verdict != 'jumping'
 
     def _halt(self, t):
