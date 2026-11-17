@@ -182,7 +182,7 @@ class ControllerNode(Node):
         # How the car is tilted, for the log only (the controller has no term for a slope): the nose
         # up by `climb` (the sine of the angle), leaning by `lean`.
         self.tilt = (2.0 * (q.x * q.z - q.y * q.w), 2.0 * (q.y * q.z + q.x * q.w))
-        self.core.late = now - t > LATE
+        self.core.late, self.core.age = now - t > LATE, min(1.0, max(0.0, now - t))
         out = self.core.step(t, pose.position.x, pose.position.y, yaw_from_quat(q), cmd_v, cmd_w)
         self.follow(self.core.following)
         if self.following:

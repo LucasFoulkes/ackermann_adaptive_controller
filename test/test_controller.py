@@ -493,3 +493,21 @@ def test_a_stuck_car_whose_odometry_creeps_can_still_be_backed_out():
         drives.append(core.step(t, x, y, psi, -0.4, 0.0).drive)
     assert min(drives) < -0.1                                         # it pushes backward
     assert next(i for i, d in enumerate(drives) if d < 0.0) <= 12     # within about a second
+
+
+@pytest.mark.parametrize('latency', [0.1, 0.4])
+def test_a_start_seen_late_does_not_run_the_throttle_up_meanwhile(latency):
+    """The poses half a second late, as on a loaded Pi (2026-11-17: the throttle rose for 0.7 s, to
+    twice what frees the car, and it left at 1 m/s for 0.2 asked). The rise past what last freed the
+    car waits for each step to show, so the throttle at the moment it moves is near what frees it,
+    and what is remembered of that does not creep up from start to start."""
+    core, plant = Controller(), car(static=2.0, odom_latency=latency, stamped=True)
+    core.age = latency
+    t = stop_go(core, plant, 0.1, (0.3, -0.3, 0.3, -0.3))
+    frees = 2.0 / 4.5                                      # what breaks this car away
+    for asked in (0.2, -0.2, 0.2, -0.2, 0.2):
+        t, v, outs = run(core, plant, (asked, 0.0), 4.0, t)
+        assert max(abs(o.drive) for o in outs) < frees + 0.10, (asked, max(abs(o.drive) for o in outs))
+        t, _, _ = run(core, plant, (0.0, 0.0), 2.0, t)
+    for way in core.ways.values():
+        assert way.breakaway < frees + 0.08

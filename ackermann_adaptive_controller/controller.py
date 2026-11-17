@@ -97,6 +97,7 @@ B_RATE, B_STEP = 0.1, 0.08  # how far one sample moves b toward what it saw; and
 
 # a start
 START_UNDER = 0.8           # it begins at this much of what last broke the car free
+START_STEP = 0.03           # past that, the throttle rises by this at a time, and waits to see what it did
 HINT = 0.03                 # [m/s] the asked way: probably moving (a sample before the latch says so)
 ROLLING = 0.8               # of what broke the car free: the first guess at what keeps it rolling
 BREAK_BLEND = 0.5           # how far one start moves the remembered breakaway
@@ -395,6 +396,8 @@ class Controller:
         self.twist, self.trust, self.latch = TwistEstimator(), Trust(), Latch()
         self.jumping = False
         self.late = False               # set by the node: this sample reached it long after it was taken
+        self.age = 0.0                  # set by the node: [s] how long after it was taken this sample came
+        self.held = None                # a start past the known breakaway: (the throttle held, since when, of which start)
         self.commands = deque(maxlen=256)       # (stamp, steer, throttle) as sent
         self.recent = deque(maxlen=3)           # (stamp, v, w): for the acceleration around the middle one
         self.t = None
@@ -599,7 +602,7 @@ class Controller:
             if self.broke is None:              # what was acting when it first moved (a sample before it showed)
                 self.broke = want * self.sent(t - self.delay - self.h)[1]
             return min(most, way.resistance or ROLLING * self.broke)
-        u = START_UNDER * way.breakaway + self.set.start_ramp * (t - self.start_t)
+        u = self._rise(t, way)
         if u < most:
             self.at_most_since = None
             return u
@@ -613,10 +616,30 @@ class Controller:
             return 0.0
         return most
 
+    def _rise(self, t, way):
+        """The throttle of a start that has not moved yet. Up to what last broke the car free it rises
+        at start_ramp. Past that it goes by START_STEP at a time, each held for as long as its effect
+        takes to show: the car's delay, a sample, and how late the poses are coming.
+
+        Rising all the way at start_ramp, the throttle went on rising while the answer was on its way:
+        2026-11-17, a loaded Pi, poses half a second late -- 14 starts ran to 0.43-0.48 of throttle
+        over 0.7 s where the car goes at about 0.25, and it left at 1 m/s for a request of 0.2. And
+        what was 'on when it first moved' was read that much too high, so the next start began higher.
+        A car never started this way knows no breakaway: it rises at start_ramp, as before."""
+        ramp = START_UNDER * way.breakaway + self.set.start_ramp * (t - self.start_t)
+        if not way.breakaway or ramp < way.breakaway:
+            return ramp
+        if self.held is None or self.held[2] != self.start_t:
+            self.held = (way.breakaway, t, self.start_t)
+        elif t - self.held[1] >= self.delay + self.h + self.age:
+            self.held = (self.held[0] + START_STEP, t, self.start_t)
+        return self.held[0]
+
     def _drive(self, t, asked, way):
         """Rolling the way asked: the resistance, and what closes the gap to the speed the car will
         have when this command takes hold."""
-        if self.mode == 'start' and (self.broke or 0.0) >= MIN_PUSH:    # it just broke free: remember what that took
+        # it just broke free: remember what that took (from a pose that came late, only if nothing is known yet)
+        if self.mode == 'start' and (self.broke or 0.0) >= MIN_PUSH and (not self.late or not way.breakaway):
             before = way.breakaway
             way.breakaway = clamp(before + BREAK_BLEND * (self.broke - before) if before else self.broke,
                                   *LIMITS['breakaway'])
