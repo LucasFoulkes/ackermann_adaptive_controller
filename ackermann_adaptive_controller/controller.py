@@ -97,8 +97,11 @@ B_RATE, B_STEP = 0.1, 0.08  # how far one sample moves b toward what it saw; and
 
 # a start
 START_UNDER = 0.8           # it begins at this much of what last broke the car free
-START_STEP = 0.03           # past that, the throttle rises by this at a time, and waits to see what it did
+START_DV = 0.08             # [m/s] launch speed-overshoot budget per step past known breakaway (scaled by b and lag)
+START_STEP_MIN, START_STEP_MAX = 0.02, 0.12
+START_GROW = 1.25           # gentle geometric step growth after repeated zero-motion probes on harder terrain
 HINT = 0.03                 # [m/s] the asked way: probably moving (a sample before the latch says so)
+START_TRAVEL = 0.002        # [m] minimum forward displacement to confirm a HINT is not backward-then-forward tire sway
 ROLLING = 0.8               # of what broke the car free: the first guess at what keeps it rolling
 BREAK_BLEND = 0.5           # how far one start moves the remembered breakaway
 STALLED_AFTER = 2.0         # [s] asked to start and not moving: reported
@@ -118,7 +121,8 @@ class Settings:
     observer: float = 5.0           # [rad/s] how fast the resistance is followed
     close_in: float = 0.4           # [s] a speed gap is closed in about this
     start_ramp: float = 0.3         # [throttle/s] a start that has not moved rises this fast
-    max_throttle: float = 0.6       # ceiling, starts included
+    max_throttle: float = 0.6       # ceiling while rolling
+    stall_throttle: float = 0.0     # ceiling while stalled (|v|<=0.06 m/s); 0 disables (uses max_throttle)
     steer_rate: float = 4.0         # [1/s] output slew: the servo's own pace
     throttle_rate: float = 2.0      # [1/s] upward only; off is at once
     neutral: float = 0.3            # [s] at rest before the other direction
@@ -406,6 +410,7 @@ class Controller:
         self.mode = 'stop'
         self.steer = self.drive = 0.0
         self.start_t = self.broke = None        # a start: since when, and the push that was on when it first moved
+        self._pose = self.start_pose = (0.0, 0.0, 0.0)
         self.at_most_since = None               # ...since when at its most without moving
         self.wanted_since = None                # since when it has been asked to move and has not
         self.zero_since = -math.inf             # since when the throttle has been at zero (None: it is not)
@@ -430,6 +435,8 @@ class Controller:
 
     def step(self, t, x, y, psi, cmd_v, cmd_w):
         ok = all(math.isfinite(n) for n in (t, x, y, psi))
+        if ok:
+            self._pose = (x, y, psi)
         sample = self.twist.update(t, x, y, psi) if ok else None
         if sample is None or sample[0] > 0.5:    # the first pose, a bad one, or a gap: stand, start again
             self.trust.forget()
@@ -522,14 +529,15 @@ class Controller:
         if push < MIN_PUSH:                     # coasting: nothing to compare with
             self.speed = max(speed, 0.0)
             return
+        prev_speed = self.speed
         net = push - way.resistance
-        miss = speed - (self.speed + way.b * net * h)
+        miss = speed - (prev_speed + way.b * net * h)
         # The same sample as the kept model would have called it. Only samples in which one of the
         # two expects the speed to change say anything about either (and a model that thinks the car
         # far stronger than it is asks for so little that, by the throttle alone, none ever would).
         kept_net = d * self.sent(t - self.kept['delay'] - h / 2.0)[1] - way.resistance
         if abs(way.b * net) >= TELL or abs(self.kept[d] * kept_net) >= TELL:
-            self._judge(miss, speed - (self.speed + self.kept[d] * kept_net * h))
+            self._judge(miss, speed - (prev_speed + self.kept[d] * kept_net * h))
         wo = self.set.observer
         self.speed = max(0.0, speed - (1.0 - min(1.0, 2.0 * wo * h)) * miss)
         way.resistance = clamp(way.resistance - wo * wo * h * miss / way.b, *LIMITS['resistance'])
@@ -592,16 +600,19 @@ class Controller:
             self.mode = 'coast'                 # the pause at zero before the other direction; coasting
             return 0.0                          # to rest was at zero already and counts
         if self.start_t is None:
-            self.start_t, self.broke = t, None
+            self.start_t, self.broke, self.start_pose = t, None, self._pose
         self.mode, most = 'start', self.most()
-        if want * self.v > HINT:
-            # The first sign of motion, a sample before the latch believes it: from here the car
-            # needs what keeps it rolling, not what freed it. Every sample the breakaway push stays
-            # on after the car is free is speed past the request. If it was noise the car stands,
-            # and the rise goes on.
+        travel = want * ((self._pose[0] - self.start_pose[0]) * math.cos(self.start_pose[2])
+                         + (self._pose[1] - self.start_pose[1]) * math.sin(self.start_pose[2]))
+        if want * self.v > HINT and travel > START_TRAVEL:
+            # First sign of real forward motion (rejecting zero-mean tire sway): hold rolling resistance
+            # while the latch confirms a second sample. Never wipe high resistance down from a tiny bounce.
             if self.broke is None:              # what was acting when it first moved (a sample before it showed)
                 self.broke = want * self.sent(t - self.delay - self.h)[1]
-            return min(most, way.resistance or ROLLING * self.broke)
+            needed = (self._launch_resistance(way, self.broke, allow_drop=(want * self.v > MOVE))
+                      if self.broke >= MIN_PUSH else way.resistance)
+            return min(most, needed)
+        self.broke = None
         u = self._rise(t, way)
         if u < most:
             self.at_most_since = None
@@ -626,28 +637,46 @@ class Controller:
         over 0.7 s where the car goes at about 0.25, and it left at 1 m/s for a request of 0.2. And
         what was 'on when it first moved' was read that much too high, so the next start began higher.
         A car never started this way knows no breakaway: it rises at start_ramp, as before."""
-        ramp = START_UNDER * way.breakaway + self.set.start_ramp * (t - self.start_t)
-        if not way.breakaway or ramp < way.breakaway:
+        floor = max(way.breakaway, way.resistance)
+        ramp = START_UNDER * floor + self.set.start_ramp * (t - self.start_t)
+        if not floor or ramp < floor:
             return ramp
+        wait = self.delay + self.h + self.age
         if self.held is None or self.held[2] != self.start_t:
-            self.held = (way.breakaway, t, self.start_t)
-        elif t - self.held[1] >= self.delay + self.h + self.age:
-            self.held = (self.held[0] + START_STEP, t, self.start_t)
+            self.held = (floor, t, self.start_t, 0)
+        elif t - self.held[1] >= wait:
+            n = self.held[3]
+            base = START_DV / max(way.b * wait, 1e-6)
+            step = clamp(base * (START_GROW ** max(0, n - 2)), START_STEP_MIN, START_STEP_MAX)
+            self.held = (self.held[0] + step, t, self.start_t, n + 1)
         return self.held[0]
+
+    @staticmethod
+    def _launch_resistance(way, broke, allow_drop=True):
+        """Rolling resistance implied by breaking free at `broke` on the current surface:
+        unchanged on the same ground, raised immediately on harder terrain/slopes, and capped downward
+        on easier ground only when confirmed by real travel (never from a tiny suspension bounce)."""
+        if way.rolled and way.breakaway:
+            hi = broke if allow_drop else LIMITS['resistance'][1]
+            return clamp(way.resistance + max(0.0, broke - way.breakaway), LIMITS['resistance'][0], hi)
+        return clamp(ROLLING * broke, *LIMITS['resistance'])
 
     def _drive(self, t, asked, way):
         """Rolling the way asked: the resistance, and what closes the gap to the speed the car will
         have when this command takes hold."""
         # it just broke free: remember what that took (from a pose that came late, only if nothing is known yet)
-        if self.mode == 'start' and (self.broke or 0.0) >= MIN_PUSH and (not self.late or not way.breakaway):
-            before = way.breakaway
-            way.breakaway = clamp(before + BREAK_BLEND * (self.broke - before) if before else self.broke,
-                                  *LIMITS['breakaway'])
-            if not before:                      # the first start this way: rolling takes somewhat less
-                way.resistance = ROLLING * self.broke       # than starting did; the observer has it from here
-            if abs(way.breakaway - before) > 0.03:
-                self.events.append((f"breakaway ({'forward' if self.latch.dir > 0 else 'reverse'})",
-                                    f'{before:.2f} -> {way.breakaway:.2f} throttle'))
+        if self.mode == 'start':
+            broke = self.broke if (self.broke or 0.0) >= MIN_PUSH else self.latch.dir * self.sent(t - self.delay - self.h)[1]
+            travel = self.latch.dir * ((self._pose[0] - self.start_pose[0]) * math.cos(self.start_pose[2])
+                                       + (self._pose[1] - self.start_pose[1]) * math.sin(self.start_pose[2]))
+            if broke >= MIN_PUSH and (not self.late or not way.breakaway):
+                before = way.breakaway
+                way.resistance = self._launch_resistance(way, broke, allow_drop=(travel > 0.008))
+                way.breakaway = clamp(before + BREAK_BLEND * (broke - before) if before else broke,
+                                      *LIMITS['breakaway'])
+                if abs(way.breakaway - before) > 0.03:
+                    self.events.append((f"breakaway ({'forward' if self.latch.dir > 0 else 'reverse'})",
+                                        f'{before:.2f} -> {way.breakaway:.2f} throttle'))
         self.mode, self.start_t = 'drive', None
         self.predicted = self._ahead(t, way)
         return clamp(way.resistance + (asked - self.predicted) / (way.b * self.set.close_in), 0.0, self.most())
@@ -669,7 +698,14 @@ class Controller:
         takes, because a car left with less than that only stands and hums."""
         if self.limit <= 0.0:
             return 0.0
-        return min(self.set.max_throttle, max(self.limit, max(way.breakaway for way in self.ways.values()) + OVER))
+        cap = self.set.max_throttle
+        if 0.0 < self.set.stall_throttle < cap:
+            speed = abs(self.v)
+            if speed <= 0.06:
+                cap = self.set.stall_throttle
+            elif speed < 0.16:
+                cap = self.set.stall_throttle + ((speed - 0.06) / 0.10) * (cap - self.set.stall_throttle)
+        return min(cap, max(self.limit, max(way.breakaway for way in self.ways.values()) + OVER))
 
     # -- steering ------------------------------------------------------------------------
 

@@ -511,3 +511,84 @@ def test_a_start_seen_late_does_not_run_the_throttle_up_meanwhile(latency):
         t, _, _ = run(core, plant, (0.0, 0.0), 2.0, t)
     for way in core.ways.values():
         assert way.breakaway < frees + 0.08
+
+
+def test_stall_throttle_caps_locked_rotor_and_opens_when_rolling():
+    c = Controller(Settings(max_throttle=0.55, stall_throttle=0.38))
+    c.v = 0.0
+    assert c.most() == pytest.approx(0.38)
+    c.v = -0.05
+    assert c.most() == pytest.approx(0.38)
+    c.v = 0.11
+    assert c.most() == pytest.approx(0.465)
+    c.v = -0.20
+    assert c.most() == pytest.approx(0.55)
+    c.limit = 0.0
+    assert c.most() == 0.0
+
+
+def test_restarting_on_a_hill_starts_from_high_resistance_not_flat_breakaway():
+    c = Controller(Settings(max_throttle=0.85, stall_throttle=0.0))
+    way = c.ways[-1]
+    way.breakaway = 0.16
+    way.resistance = 0.34
+    c.start_t = 10.0
+    u0 = c._rise(10.0, way)
+    assert u0 == pytest.approx(0.8 * 0.34)
+    u1 = c._rise(10.3, way)
+    assert u1 >= 0.34
+
+
+def test_start_step_scales_with_learned_motor_gain_and_latency():
+    # Heavy/geared motor (low b) takes larger steps than a hot motor (high b), and lag shrinks steps
+    heavy = Controller()
+    heavy.ways[1].breakaway, heavy.ways[1].b = 0.20, 5.0
+    heavy.delay, heavy.h, heavy.age, heavy.start_t = 0.10, 0.06, 0.04, 1.0
+    heavy._rise(1.5, heavy.ways[1])                         # enters held at 0.20
+    u_heavy = heavy._rise(1.75, heavy.ways[1])
+
+    hot = Controller()
+    hot.ways[1].breakaway, hot.ways[1].b = 0.20, 20.0
+    hot.delay, hot.h, hot.age, hot.start_t = 0.10, 0.06, 0.04, 1.0
+    hot._rise(1.5, hot.ways[1])
+    u_hot = hot._rise(1.75, hot.ways[1])
+
+    laggy = Controller()
+    laggy.ways[1].breakaway, laggy.ways[1].b = 0.20, 5.0
+    laggy.delay, laggy.h, laggy.age, laggy.start_t = 0.10, 0.06, 0.40, 1.0
+    laggy._rise(1.5, laggy.ways[1])
+    u_laggy = laggy._rise(2.15, laggy.ways[1])
+
+    assert (u_heavy - 0.20) > 2.0 * (u_hot - 0.20)
+    assert (u_heavy - 0.20) > 2.0 * (u_laggy - 0.20)
+
+
+def test_launch_adapts_rolling_resistance_immediately_to_harder_or_easier_terrain():
+    core, plant = Controller(Settings(max_throttle=0.85)), car(odom_latency=0.09, stamped=True)
+    # Learn smooth indoor floor first
+    t, _, _ = run(core, plant, (0.4, 0.0), 6.0, 0.1)
+    t, _, _ = run(core, plant, (0.0, 0.0), 2.0, t)
+    indoor_res = core.ways[1].resistance
+    # Move onto thick grass / hill (3x friction) and start from rest: must adapt on the first launch
+    plant.static, plant.kinetic = 3.0, 2.7
+    t, v, outs = run(core, plant, (0.4, 0.0), 5.0, t)
+    assert core.ways[1].resistance > indoor_res + 0.25
+    assert mean(v[-15:]) == pytest.approx(0.4, abs=0.05)
+    # Return to smooth floor: launch resistance must drop immediately without running away
+    t, _, _ = run(core, plant, (0.0, 0.0), 2.0, t)
+    plant.static, plant.kinetic = 1.3, 0.9
+    t, v, _ = run(core, plant, (0.35, 0.0), 5.0, t)
+    assert max(v) < 0.70 and mean(v[-15:]) == pytest.approx(0.35, abs=0.04)
+
+
+def test_tire_sway_on_grass_does_not_wipe_resistance_or_block_breakaway():
+    core, plant = Controller(Settings(max_throttle=0.95, observer=3.5, close_in=0.45)), car(
+        b0=6.0, static=3.5, kinetic=3.2, sway=0.010, odom_latency=0.08, stamped=True)
+    core.age = 0.08
+    core.ways[1].resistance, core.ways[1].breakaway, core.ways[1].b = 0.55, 0.45, 6.0
+    t = 0.1
+    for _ in range(3):
+        t, v, _ = run(core, plant, (0.35, 0.0), 4.0, t)
+        assert core.ways[1].resistance >= 0.45
+        assert max(v) > 0.20
+        t, _, _ = run(core, plant, (0.0, 0.0), 1.5, t)
