@@ -253,7 +253,6 @@ class Controller:
         self.late = False                       # this pose reached the node long after it was taken
         self.age = 0.0                          # [s] how long after
         self.commands = deque(maxlen=256)       # (stamp, steer, throttle) as sent, under the stamp of the pose they answered
-        self.turns_asked = deque(maxlen=64)     # (stamp, the curvature asked)
         self.t = None
         self.h = self.v = self.w = 0.0          # the last sample: its step, speed and yaw rate
         self.speed = 0.0                        # the observer's speed, the way the car rolls
@@ -501,11 +500,11 @@ class Controller:
             self.launch = None
         gap = self.asked - self.speed
         u = way.resistance + gap / (way.response * self.set.close_in)
-        if -gap > max(OVER, OVER_SHARE * self.asked) and (u >= MIN_PUSH or self.over):
-            # Too fast, and the model would still push (it holds the ground for harder than it is: a car
-            # that was held and came free, a start taken for harder ground). Off until it is back; the
-            # resistance back to what it was when the car last kept up. (Asked to go slower, the same
-            # gap is just slowing: the model says no push, and nothing is wrong with it.)
+        if -gap > max(OVER, OVER_SHARE * self.asked) and (u > (way.kept or MIN_PUSH) or self.over):
+            # Too fast, and the model would still give it more than held its speed when it last kept up:
+            # it takes the ground for harder than it is (a car that was held and came free, a start taken
+            # for harder ground). Off until it is back; the resistance back to that. (Asked to go slower,
+            # the same gap is just slowing: the model gives less than that, and nothing is wrong with it.)
             if not self.over:
                 self.over, self.launch = True, None
                 was = way.resistance
@@ -544,16 +543,16 @@ class Controller:
         if not want:
             return 0.0
         turn = self.turns[want]
-        self.turns_asked.append((t, curvature))
-        # The trim: the turn the car did against the one asked when the steering now showing was sent.
-        # Not while the steering is at its end and more is asked: there is no more.
+        # The trim: the turn the car did against the one the steering now showing was sent for (what the
+        # line says of it, the trim taken off again). Not against the turn asked: the servo is still on
+        # its way to that, and a trim fed on that swings the wheels past it. And not while the steering
+        # is at its end and more is wanted: there is no more.
         if self.turning is not None and self.latch.dir == want:
-            then = next((k for stamp, k in reversed(self.turns_asked) if stamp <= t - self.set.steer_delay), None)
-            if then is not None:
-                miss = then - self.turning
-                if not (abs(self.steer) >= 1.0 and miss * self.steer > 0.0):
-                    gain = turn.gain[1 if self.steer >= 0.0 else -1]
-                    self.trim[want] = clamp(self.trim[want] + TRIM_RATE * miss / gain * self.h, -TRIM_MOST, TRIM_MOST)
+            was = self.sent(t - self.set.steer_delay)[0]
+            miss = turn.at(was - self.trim[want]) - self.turning
+            if not (abs(self.steer) >= 1.0 and miss * self.steer > 0.0):
+                gain = turn.gain[1 if was >= 0.0 else -1]
+                self.trim[want] = clamp(self.trim[want] + TRIM_RATE * miss / gain * self.h, -TRIM_MOST, TRIM_MOST)
         return clamp(turn.steer_for(curvature) + self.trim[want], -1.0, 1.0)
 
     # -- out -----------------------------------------------------------------------------

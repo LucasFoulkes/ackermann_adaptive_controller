@@ -53,7 +53,7 @@ ODOM_TIMEOUT = 0.3          # [s] without a pose: there is no odometry
 HAND_FOR = 0.5              # [s] after a command by hand: the car is the person's
 LATE = 0.25                 # [s] a pose older than this when it arrives is driven on, and not learned from
 PICO_TIMEOUT = 0.5          # [s] without the driver's state: nothing is asked of the car
-FIELDS = ('t', 'cmd_v', 'cmd_k', 'v', 'k', 'steer', 'drive', 'mode', 'rolling', 'stalled', 'following', 'by_hand',
+FIELDS = ('t', 'cmd_v', 'cmd_k', 'v', 'k', 'steer', 'drive', 'way', 'mode', 'rolling', 'stalled', 'following', 'by_hand',
           'over', 'late', 'speed', 'resistance', 'start', 'response', 'extra', 'straight', 'left', 'right', 'trim',
           'radius_left', 'radius_right')
 
@@ -90,7 +90,7 @@ def row(core, cmd_v, cmd_w, out, by_hand):
     speed, turn = core.ways[way], core.turns[way]
     return dict(t=core.t or 0.0, cmd_v=cmd_v, cmd_k=cmd_w / cmd_v if abs(cmd_v) >= 0.03 else 0.0,
                 v=core.v, k=math.nan if core.turning is None else core.turning,
-                steer=core.steer, drive=core.drive, mode=float(MODES.index(core.mode)),
+                steer=core.steer, drive=core.drive, way=float(way), mode=float(MODES.index(core.mode)),
                 rolling=float(core.latch.rolling), stalled=float(out.stalled), following=float(core.following),
                 by_hand=float(by_hand), over=float(core.over), late=float(core.late),
                 speed=core.latch.dir * core.speed, resistance=speed.resistance,

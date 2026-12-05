@@ -18,9 +18,12 @@ class Feed:
         self.t, self.x, self.y, self.psi = 100.0, 0.0, 0.0, 0.0
         self.core.sample(self.t, self.x, self.y, self.psi)
 
-    def step(self, v=0.0, w=0.0, cmd=(0.0, 0.0), hand=None, late=False, dt=H):
-        """The car moved at v [m/s] turning at w [rad/s] since the last pose."""
+    def step(self, v=0.0, w=0.0, cmd=(0.0, 0.0), hand=None, late=False, dt=H, turns=None):
+        """The car moved at v [m/s] turning at w [rad/s] since the last pose; or turning as `turns` says
+        (steering -> curvature) of the steering that was sent steer_delay ago."""
         self.t += dt
+        if turns:
+            w = v * turns(self.core.sent(self.t - self.core.set.steer_delay)[0])
         self.psi += w * dt
         self.x += v * dt * math.cos(self.psi)
         self.y += v * dt * math.sin(self.psi)
@@ -44,7 +47,8 @@ class Feed:
         else:
             raise AssertionError(f'never reached {breakaway}')
         sign = 1 if cmd[0] > 0 else -1
-        return stood, [self.step(v=sign * speed, cmd=cmd).drive for _ in range(6)]
+        speeds = speed if isinstance(speed, (list, tuple)) else [speed] * 6
+        return stood, [self.step(v=sign * v, cmd=cmd).drive for v in speeds]
 
 
 def rolling(resistance=0.25, speed=0.3, **settings):
@@ -84,8 +88,8 @@ def test_near_the_middle_a_miss_is_the_middles_and_far_from_it_the_sides():
     near, far = Turn(1.5), Turn(1.5)
     near.learn(0.05, 0.3)
     far.learn(1.0, 1.8)
-    assert near.straight > 10 * abs(near.gain[1] - 1.5)
-    assert far.gain[1] - 1.5 > 5 * far.straight
+    assert near.straight > 10 * abs(near.gain[1] - 1.5) * 0.05     # of what the line now says more at that steering
+    assert (far.gain[1] - 1.5) * 1.0 > 5 * far.straight
 
 
 def test_odometry_that_cannot_be_true_is_doubted_and_then_not_driven_on():
@@ -119,15 +123,15 @@ def test_a_car_never_driven_is_started_from_zero_and_known_after_one_start():
     assert stood[0] < 0.02 and all(b >= a for a, b in zip(stood, stood[1:]))        # from nothing, up
     assert max(b - a for a, b in zip(stood, stood[1:])) <= 0.3 * H + 1e-9            # at start_ramp
     known = feed.core.ways[1].resistance
-    assert 0.15 <= known <= 0.25                                    # what broke it free, less the extra
-    assert max(moved) <= known + 0.03                               # rolling: to the rolling value, not on up
+    assert 0.12 <= known <= 0.25                                    # what was on when it moved (a delay before it showed), less the extra
+    assert max(moved) <= known + 0.05                               # rolling: the rolling value and the gap to 0.3, not on up
 
 
 def test_a_known_car_starts_from_just_under_what_a_start_takes_and_then_goes_in_steps():
     feed = Feed()
     feed.core.ways[1].resistance = 0.25                             # with the extra (0.05): a start takes 0.30
     sent = [out.drive for out in feed.run(1.0, cmd=(0.3, 0.0))]
-    assert sent[5] == pytest.approx(0.8 * 0.30, abs=0.03)           # there at once (as fast as the throttle may rise)
+    assert 0.8 * 0.30 <= sent[4] <= 0.30 + 1e-9                     # there at once (as fast as the throttle may rise)
     reached = next(i for i, u in enumerate(sent) if u >= 0.30 - 1e-9)
     assert reached * H == pytest.approx(0.2, abs=0.1)               # then at start_ramp to 0.30
     held = sent[reached:reached + 5]
@@ -139,8 +143,9 @@ def test_a_car_that_was_held_and_comes_free_is_not_sent_off():
     feed = Feed()
     way = feed.core.ways[1]
     way.resistance = way.kept = 0.25
-    stood, moved = feed.until_it_moves_at(0.55, (0.3, 0.0))         # something held it: it took 0.55, not 0.30
-    assert max(moved) <= 0.25 + 1e-9                                # rolling: what rolling takes, not what freed it
+    # something held it: it took 0.55, not 0.30; free, it gathers speed as a car under that much does
+    stood, moved = feed.until_it_moves_at(0.55, (0.3, 0.0), speed=[0.08, 0.15, 0.22, 0.3, 0.3, 0.3])
+    assert max(moved) <= 0.25 + 0.3 / (7.5 * 0.4) + 1e-9            # rolling: what rolling takes and the gap to 0.3, not what freed it
     assert way.resistance == pytest.approx(0.25, abs=0.03)          # and the ground is not taken for harder
 
 
@@ -150,10 +155,10 @@ def test_ground_that_takes_more_is_learned_from_the_car_standing_again():
     way.resistance = way.kept = 0.25
     feed.until_it_moves_at(0.55, (0.3, 0.0))                        # it broke free at 0.55 ...
     feed.run(0.6, cmd=(0.3, 0.0))                                   # ... and stood again at once, still asked
-    assert way.resistance == pytest.approx(0.55 - way.extra, abs=0.03)
+    assert 0.40 <= way.resistance <= 0.55 - way.extra               # what was on when it moved, less the extra
     assert any(what.startswith('ground') for what, _ in feed.core.events)
     stood, _ = feed.until_it_moves_at(0.5, (0.3, 0.0))
-    assert stood[5] >= 0.8 * 0.5                                    # the next start begins where this ground starts
+    assert stood[5] >= 0.8 * 0.4                                    # the next start begins where this ground starts
 
 
 def test_a_car_stopped_by_something_keeps_the_resistance_it_rolled_with():
@@ -232,27 +237,33 @@ def test_the_other_way_waits_for_the_car_to_crawl_and_for_a_pause_at_neutral():
 
 def test_the_steering_is_what_the_turn_line_says_at_the_servos_pace():
     feed = rolling()
-    sent = [out.steer for out in feed.run(0.5, v=0.3, w=0.3 * 0.9, cmd=(0.3, 0.3 * 0.9))]      # a turn of 0.9 1/m, and it does it
-    assert sent[0] == pytest.approx(4.0 * H) and sent[-1] == pytest.approx(0.9 / 1.5, abs=0.03)
+    sent = [out.steer for out in feed.run(0.2, v=0.3, cmd=(0.3, 0.3 * 0.9))]       # a turn of 0.9 1/m asked
+    assert sent[0] == pytest.approx(4.0 * H) and sent[-1] == pytest.approx(0.9 / 1.5)
+    as_guessed = lambda steer: 1.5 * steer                          # and the car turns as the guess has it
+    assert feed.run(2.0, v=0.3, cmd=(0.3, 0.3 * 0.9), turns=as_guessed)[-1].steer == pytest.approx(0.6, abs=0.02)
 
 
 def test_a_turn_that_comes_out_too_wide_is_trimmed_until_it_is_not():
     feed = rolling()
-    sent = [out.steer for out in feed.run(1.5, v=0.3, w=0.3 * 0.6, cmd=(0.3, 0.3 * 0.9))]      # asked 0.9, it does 0.6
-    assert sent[-1] > sent[15] > 0.9 / 1.5 and feed.core.trim[1] > 0.05
-    feed.run(10.0, v=0.3, w=0.3 * 0.6, cmd=(0.3, 0.3 * 0.9))
-    assert feed.core.trim[1] <= TRIM_MOST + 1e-9
+    wide = lambda steer: 1.0 * steer                                # this car turns a third less than the guess
+    sent = [out.steer for out in feed.run(1.5, v=0.3, cmd=(0.3, 0.3 * 0.9), turns=wide)]
+    assert sent[10] == pytest.approx(0.9 / 1.5, abs=0.03)           # first what the guess says, and the turn comes out 0.6
+    assert sent[-1] > sent[25] > 0.62 and feed.core.trim[1] > 0.03  # then more, from the trim, before the line has learned
+    feed.run(8.0, v=0.3, cmd=(0.3, 0.3 * 0.9), turns=wide)
+    assert feed.core.turning == pytest.approx(0.9, abs=0.05)        # the turn asked
+    assert feed.core.turns[1].gain[1] == pytest.approx(1.0, abs=0.1) and abs(feed.core.trim[1]) <= TRIM_MOST   # and the line has it
 
 
 def test_at_the_end_of_the_steering_nothing_is_trimmed_on():
     feed = rolling()
-    feed.run(3.0, v=0.3, w=0.3 * 1.2, cmd=(0.3, 0.3 * 3.0))        # more asked than the car has
+    feed.run(3.0, v=0.3, cmd=(0.3, 0.3 * 3.0), turns=lambda steer: 1.2 * steer)    # more asked than the car has
     assert feed.core.steer == 1.0 and feed.core.trim[1] < 0.03
+    assert feed.core.turns[1].most(1) == pytest.approx(1.2, abs=0.1)                # and what it has is known
 
 
 def test_standing_the_wheels_are_straight():
     feed = rolling()
-    feed.run(0.5, v=0.3, w=0.2, cmd=(0.3, 0.3))
+    feed.run(0.5, v=0.3, cmd=(0.3, 0.3), turns=lambda steer: 1.5 * steer)
     assert feed.run(1.0, v=0.0, cmd=(0.0, 0.5))[-1].steer == 0.0
 
 
