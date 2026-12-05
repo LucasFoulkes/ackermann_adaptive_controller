@@ -10,7 +10,8 @@
          /hand/steering, /hand/throttle (Float32)       a person's own commands, raw: sent on as they are
     out  /actuators/steering/command, /actuators/throttle/command (Float32, -1..1; steering: left positive)
          ~/debug       one row per pose of the odometry, its field names in the layout (FIELDS)
-         ~/capability  the tightest turns the car has (latched)
+         ~/capability  the tightest turns the car has (latched: at the start, and again each time the car
+                       comes to rest, when there may be something new in it)
 
 One step per pose of the odometry: the pose is learned from, and the command for the request goes out at
 once. Nothing is repeated in between: the Pico stops the car when nothing comes for 0.5 s (its watchdog,
@@ -18,10 +19,10 @@ the one place that decides that), and so it does when this node dies.
 
 This node is the one sender to the actuators (the Pico's driver stops when two nodes send). So what a
 person sends by hand comes through here too: a command on /hand/... goes on untouched, as it comes, and
-for HAND_FOR after the last of them the controller sends nothing of its own. It still watches the poses
-and what was sent, and learns the car from the person's driving.
+for as long as the Pico goes on doing it (WATCHDOG) the controller sends nothing of its own. It still watches
+the poses and what was sent, and learns the car from the person's driving.
 
-The request is zero when it is older than cmd_vel_timeout or the Pico's driver has gone quiet. Without
+The request is zero when it is older than that same time, or the Pico's driver has been quiet that long. Without
 odometry it can believe (none for ODOM_TIMEOUT, or one that jumps: controller.py) it does not drive: one
 zero goes out and then nothing; the debug row says so (following 0) and by hand the car still drives.
 
@@ -49,13 +50,16 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.signals import SignalHandlerOptions
 from std_msgs.msg import Float32, Float64MultiArray, MultiArrayDimension
 
-from .controller import MODES, Controller, Output, Settings
+from .controller import MIN_SPEED, MODES, Controller, Output, Settings
 from .input_health import OdomHealth
 
 ODOM_TIMEOUT = 0.3          # [s] without a pose: there is no odometry
-HAND_FOR = 0.5              # [s] after a command by hand: the car is the person's
+WATCHDOG = 0.5              # [s] the Pico does its last command this long and then stops (its firmware's
+                            # WATCHDOG_MS; the driver's input_timeout in drive.yaml). One time, so one number,
+                            # for the three things here that follow from it: a command by hand is the car's
+                            # for this long, a request is good for this long, and the driver silent for this
+                            # long is no driver
 LATE = 0.25                 # [s] a pose older than this when it arrives is driven on, and not learned from
-PICO_TIMEOUT = 0.5          # [s] without the driver's state: nothing is asked of the car
 FIELDS = ('t', 'cmd_v', 'cmd_k', 'v', 'k', 'steer', 'drive', 'way', 'mode', 'rolling', 'stalled', 'following', 'by_hand',
           'over', 'late', 'speed', 'resistance', 'start', 'response', 'extra', 'straight', 'left', 'right', 'trim',
           'radius_left', 'radius_right')
@@ -89,9 +93,9 @@ def write_atomic(path, state):
 
 def row(core, cmd_v, cmd_w, out, by_hand):
     """What the controller did with one pose and what it knows, by FIELDS: for the log and the phone."""
-    way = (cmd_v > 0) - (cmd_v < 0) if abs(cmd_v) >= 0.03 else core.latch.dir or 1
+    way = (cmd_v > 0) - (cmd_v < 0) if abs(cmd_v) >= MIN_SPEED else core.latch.dir or 1
     speed, turn = core.ways[way], core.turns[way]
-    return dict(t=core.t or 0.0, cmd_v=cmd_v, cmd_k=cmd_w / cmd_v if abs(cmd_v) >= 0.03 else 0.0,
+    return dict(t=core.t or 0.0, cmd_v=cmd_v, cmd_k=cmd_w / cmd_v if abs(cmd_v) >= MIN_SPEED else 0.0,
                 v=core.v, k=math.nan if core.turning is None else core.turning,
                 steer=core.steer, drive=core.drive, way=float(way), mode=float(MODES.index(core.mode)),
                 rolling=float(core.latch.rolling), stalled=float(out.stalled), following=float(core.following),
@@ -112,7 +116,7 @@ class ControllerNode(Node):
             ('steering_topic', '/actuators/steering/command'), ('throttle_topic', '/actuators/throttle/command'),
             ('hand_steering_topic', '/hand/steering'), ('hand_throttle_topic', '/hand/throttle'),
             ('odom_frame', 'odom'), ('base_frame', 'base_link'), ('odom_max_age', 0.5),
-            ('motion_speed_limit', 1.5), ('motion_yaw_rate_limit', 4.5), ('cmd_vel_timeout', 0.5),
+            ('motion_speed_limit', 1.5), ('motion_yaw_rate_limit', 4.5),
             ('state_file', os.path.expanduser('~/.ros/drive_model.yaml')),
             *[(f.name, getattr(defaults, f.name)) for f in fields(Settings)],
         ])
@@ -120,7 +124,7 @@ class ControllerNode(Node):
         self.core = Controller(Settings(**{f.name: float(p[f.name]) for f in fields(Settings)}))
         self.health = OdomHealth(float(p['odom_max_age']), str(p['odom_frame']), str(p['base_frame']))
         self.speed_limit, self.yaw_limit = float(p['motion_speed_limit']), float(p['motion_yaw_rate_limit'])
-        self.cmd_timeout, self.state_file = float(p['cmd_vel_timeout']), str(p['state_file'])
+        self.state_file = str(p['state_file'])
         self.cmd, self.cmd_at, self.pico_at, self.odom_at = (0.0, 0.0), None, None, None
         self.hand, self.hand_at = [0.0, 0.0], None      # steering and throttle by hand, and when the last came
         self.following = False
@@ -139,7 +143,7 @@ class ControllerNode(Node):
         for i, name in enumerate(('hand_steering_topic', 'hand_throttle_topic')):
             self.create_subscription(Float32, p[name], lambda msg, i=i: self.on_hand(i, msg.data), 1)
         self.create_timer(0.1, self.watch)
-        self.create_timer(1.0, self.publish_capability)
+        self.publish_capability()
         s = self.core.set
         self.get_logger().info(f'a speed gap is closed in {s.close_in} s, throttle up to {s.max_throttle}; '
                                f'the car answers after {s.delay} s (throttle) and {s.steer_delay} s (steering)')
@@ -176,9 +180,9 @@ class ControllerNode(Node):
         was, rolled = self.following, self.core.latch.rolling
         self.following = self.core.sample(t, pose.position.x, pose.position.y, yaw_from_quat(pose.orientation),
                                           late=now - t > LATE, age=min(1.0, max(0.0, now - t)))
-        by_hand = self.fresh(self.hand_at, HAND_FOR)
-        cmd_v, cmd_w = self.cmd if self.fresh(self.cmd_at, self.cmd_timeout) else (0.0, 0.0)
-        if by_hand or not self.fresh(self.pico_at, PICO_TIMEOUT):
+        by_hand = self.fresh(self.hand_at, WATCHDOG)
+        cmd_v, cmd_w = self.cmd if self.fresh(self.cmd_at, WATCHDOG) else (0.0, 0.0)
+        if by_hand or not self.fresh(self.pico_at, WATCHDOG):
             cmd_v = cmd_w = 0.0                     # nothing of it would arrive: do not wind up a start
         out = Output()
         if by_hand:
@@ -195,6 +199,7 @@ class ControllerNode(Node):
         self.say(cmd_v, cmd_w, out, by_hand)
         if rolled and not self.core.latch.rolling:
             self.save()                             # it came to rest: what this roll taught, kept
+            self.publish_capability()               # and told
 
     # -- out -----------------------------------------------------------------------------
 
@@ -205,7 +210,7 @@ class ControllerNode(Node):
     def lost(self):
         """The odometry cannot be driven on any more: one zero, and then nothing from here."""
         self.get_logger().warning('no odometry to drive on: the car stands (by hand it still drives)')
-        if not self.fresh(self.hand_at, HAND_FOR):
+        if not self.fresh(self.hand_at, WATCHDOG):
             self.send(0.0, 0.0)
 
     def watch(self):
@@ -216,7 +221,7 @@ class ControllerNode(Node):
             self.following = self.core.following = False
             self.lost()
         if time.monotonic() - self.said_at > 0.5:
-            self.say(0.0, 0.0, Output(), self.fresh(self.hand_at, HAND_FOR))
+            self.say(0.0, 0.0, Output(), self.fresh(self.hand_at, WATCHDOG))
 
     def say(self, cmd_v, cmd_w, out, by_hand):
         values = row(self.core, cmd_v, cmd_w, out, by_hand)
