@@ -45,7 +45,7 @@ The car is a few numbers, per direction of travel:
 Commands on `/hand/...` go on to the actuators untouched (this node is the one sender to them); for 0.5 s
 after the last of them the controller sends nothing of its own, and learns from the person's driving.
 
-What it learned of the car is kept in `~/.ros/drive_model.yaml` (every 30 s and at shutdown). The resistance
+What it learned of the car is kept in `~/.ros/drive_model.yaml` (saved each time the car comes to rest, and at shutdown). The resistance
 is not kept: it is the ground of the day, and the first start finds it.
 
 ## Files

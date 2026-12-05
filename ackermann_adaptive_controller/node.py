@@ -25,8 +25,11 @@ The request is zero when it is older than cmd_vel_timeout or the Pico's driver h
 odometry it can believe (none for ODOM_TIMEOUT, or one that jumps: controller.py) it does not drive: one
 zero goes out and then nothing; the debug row says so (following 0) and by hand the car still drives.
 
-What it has learned of the car is saved to `state_file` every `save_period` seconds and at shutdown, and
-loaded at the start.
+What it has learned of the car is loaded from `state_file` at the start and saved there each time the car
+comes to rest, and at shutdown. The car is learned only while it rolls, so at rest is when there is something
+new to keep; and a save takes the node 40 ms (measured on the Pi, 2026-12-05: the file is put on the disk
+before it counts), which is a pose's worth of time that a standing car does not miss. (Until then it was
+saved every 30 s, a number with no reason behind it, driving or not.)
 """
 import math
 import os
@@ -110,7 +113,7 @@ class ControllerNode(Node):
             ('hand_steering_topic', '/hand/steering'), ('hand_throttle_topic', '/hand/throttle'),
             ('odom_frame', 'odom'), ('base_frame', 'base_link'), ('odom_max_age', 0.5),
             ('motion_speed_limit', 1.5), ('motion_yaw_rate_limit', 4.5), ('cmd_vel_timeout', 0.5),
-            ('state_file', os.path.expanduser('~/.ros/drive_model.yaml')), ('save_period', 30.0),
+            ('state_file', os.path.expanduser('~/.ros/drive_model.yaml')),
             *[(f.name, getattr(defaults, f.name)) for f in fields(Settings)],
         ])
         p = {d.name: d.value for d in declared}
@@ -137,7 +140,6 @@ class ControllerNode(Node):
             self.create_subscription(Float32, p[name], lambda msg, i=i: self.on_hand(i, msg.data), 1)
         self.create_timer(0.1, self.watch)
         self.create_timer(1.0, self.publish_capability)
-        self.create_timer(float(p['save_period']), self.save)
         s = self.core.set
         self.get_logger().info(f'a speed gap is closed in {s.close_in} s, throttle up to {s.max_throttle}; '
                                f'the car answers after {s.delay} s (throttle) and {s.steer_delay} s (steering)')
@@ -171,7 +173,7 @@ class ControllerNode(Node):
             return                                  # not odometry: watch() notices that none comes
         self.odom_at = time.monotonic()
         pose, t = msg.pose.pose, msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-        was = self.following
+        was, rolled = self.following, self.core.latch.rolling
         self.following = self.core.sample(t, pose.position.x, pose.position.y, yaw_from_quat(pose.orientation),
                                           late=now - t > LATE, age=min(1.0, max(0.0, now - t)))
         by_hand = self.fresh(self.hand_at, HAND_FOR)
@@ -191,6 +193,8 @@ class ControllerNode(Node):
             self.get_logger().info(f'{what}: {happened}')
         self.core.events.clear()
         self.say(cmd_v, cmd_w, out, by_hand)
+        if rolled and not self.core.latch.rolling:
+            self.save()                             # it came to rest: what this roll taught, kept
 
     # -- out -----------------------------------------------------------------------------
 
