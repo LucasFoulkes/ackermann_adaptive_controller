@@ -16,7 +16,7 @@ def turning_limits(parameters):
     planner."""
     settings = Settings(**{f.name: float(parameters[f.name]) for f in fields(Settings) if f.name in parameters})
     core, source = Controller(settings), 'controller_prior'
-    path = Path(parameters.get('state_file', str(Path.home() / '.ros/controller.yaml'))).expanduser()
+    path = Path(parameters.get('state_file', str(Path.home() / '.ros/drive_model.yaml'))).expanduser()
     try:
         if core.load(yaml.safe_load(path.read_text())):
             source = 'saved_controller_model'

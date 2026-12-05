@@ -16,10 +16,9 @@ def test_without_a_saved_state_the_limits_are_the_controllers_guess(tmp_path):
 
 def test_with_a_saved_state_the_limits_are_what_was_learned(tmp_path):
     core = Controller(Settings())
-    for _ in range(40):
+    for _ in range(200):
         for steer in (-1.0, -0.5, 0.0, 0.5, 1.0):
-            core.curves[1].learn(steer, (1.25 if steer > 0 else 1.0) * steer)
-    core.kept_steering[1] = core.curves[1].copy()
+            core.turns[1].learn(steer, (1.25 if steer > 0 else 1.0) * steer)
     path = tmp_path / 'state.yaml'
     path.write_text(yaml.safe_dump(core.state()))
     limits = turning_limits({'state_file': str(path), 'radius_push_margin': 1.5, 'something_else': True})
