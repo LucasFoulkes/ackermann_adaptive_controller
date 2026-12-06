@@ -1,11 +1,12 @@
 """The controller, piece by piece. No model of a car here: each test dictates the poses (how fast the car
 moves, how it turns) and looks at what the controller sends and what it learns from them."""
 import math
+import random
 
 import pytest
 
 from ackermann_adaptive_controller.controller import (
-    LET_GO_AFTER, LET_GO_FOR, LIMITS, SEEN, TRIM_MOST, Controller, Latch, Settings, Trust, Turn)
+    LET_GO_AFTER, LET_GO_FOR, LIMITS, NOISE, SEEN, TRIM_MOST, Controller, Latch, Settings, Trust, Turn)
 
 H = 1.0 / 30.0
 
@@ -56,8 +57,8 @@ def rolling(resistance=0.25, speed=0.3, **settings):
     feed = Feed(**settings)
     way = feed.core.ways[1]
     way.resistance = way.kept = resistance
-    feed.core.commands.append((feed.t - 1.0, 0.0, resistance))
-    feed.core.steer, feed.core.drive = 0.0, resistance
+    feed.core.commands.append((feed.t - 1.0, 0.0, way.holds(speed)))
+    feed.core.steer, feed.core.drive = 0.0, way.holds(speed)
     feed.run(1.5, v=speed, cmd=(speed, 0.0))
     return feed
 
@@ -82,6 +83,20 @@ def test_the_turn_line_is_learned_from_driving_it():
     assert turn.straight == pytest.approx(-0.06, abs=0.02)
     assert turn.gain[1] == pytest.approx(1.9, abs=0.05) and turn.gain[-1] == pytest.approx(1.4, abs=0.05)
     assert turn.seen == {1: SEEN, -1: SEEN}
+
+
+def test_the_tightest_turn_is_what_the_car_did_at_the_end_of_its_steering_not_what_the_line_says():
+    turn = Turn(1.5)
+
+    def car(steer):                                                 # it turns 2.0 1/m per steering up to 0.7, and no more beyond
+        return 2.0 * max(-0.7, min(0.7, steer))
+    for i in range(SEEN - 1):
+        for steer in (0.3, 0.6, 1.0):
+            turn.learn(steer, car(steer))
+    assert turn.most(1) == pytest.approx(turn.at(1.0)) and turn.most(1) > 1.5       # not seen often enough yet: the line, which says more
+    turn.learn(1.0, car(1.0))
+    assert turn.most(1) == pytest.approx(1.4)                       # seen: what it did
+    assert turn.most(-1) == pytest.approx(-turn.at(-1.0))           # the other side, never steered to: the line still
 
 
 def test_near_the_middle_a_miss_is_the_middles_and_far_from_it_the_sides():
@@ -143,9 +158,10 @@ def test_a_car_that_was_held_and_comes_free_is_not_sent_off():
     feed = Feed()
     way = feed.core.ways[1]
     way.resistance = way.kept = 0.25
-    # something held it: it took 0.55, not 0.30; free, it gathers speed as a car under that much does
-    stood, moved = feed.until_it_moves_at(0.55, (0.3, 0.0), speed=[0.08, 0.15, 0.22, 0.3, 0.3, 0.3])
-    assert max(moved) <= 0.25 + 0.3 / (7.5 * 0.4) + 1e-9            # rolling: what rolling takes and the gap to 0.3, not what freed it
+    # something held it: it took 0.45, not 0.30; free, it gathers speed as a car under that much does (the
+    # response times what is over the resistance, for as long as that throttle is still on its way: the delay)
+    stood, moved = feed.until_it_moves_at(0.45, (0.3, 0.0), speed=[0.13, 0.27, 0.40, 0.53, 0.53, 0.50])
+    assert max(moved) <= way.holds(0.3) + 0.3 / (way.response * 0.4) + 1e-9    # rolling: what rolling takes and the gap to 0.3, not what freed it
     assert way.resistance == pytest.approx(0.25, abs=0.03)          # and the ground is not taken for harder
 
 
@@ -154,11 +170,10 @@ def test_ground_that_takes_more_is_learned_from_the_car_standing_again():
     way = feed.core.ways[1]
     way.resistance = way.kept = 0.25
     feed.until_it_moves_at(0.55, (0.3, 0.0))                        # it broke free at 0.55 ...
-    feed.run(0.6, cmd=(0.3, 0.0))                                   # ... and stood again at once, still asked
+    out = feed.run(0.6, cmd=(0.3, 0.0))[-1]                         # ... and stood again at once, still asked
     assert 0.40 <= way.resistance <= 0.55 - way.extra               # what was on when it moved, less the extra
     assert any(what.startswith('ground') for what, _ in feed.core.events)
-    stood, _ = feed.until_it_moves_at(0.5, (0.3, 0.0))
-    assert stood[5] >= 0.8 * 0.4                                    # the next start begins where this ground starts
+    assert feed.core.mode == 'start' and out.drive >= 0.8 * 0.4     # the next start begins where this ground starts
 
 
 def test_a_car_stopped_by_something_keeps_the_resistance_it_rolled_with():
@@ -192,17 +207,27 @@ def test_a_start_like_any_other_teaches_what_a_start_takes_over_rolling():
 
 # -- rolling ---------------------------------------------------------------------------------
 
-def test_at_the_asked_speed_the_throttle_is_the_resistance():
+def test_at_the_asked_speed_the_throttle_is_what_holds_that_speed():
     feed = rolling(resistance=0.25, speed=0.3)
     out = feed.run(1.0, v=0.3, cmd=(0.3, 0.0))[-1]
-    assert out.drive == pytest.approx(0.25, abs=0.02) and feed.core.mode == 'drive'
-    assert feed.core.ways[1].resistance == pytest.approx(0.25, abs=0.02)
+    way = feed.core.ways[1]
+    assert out.drive == pytest.approx(0.25 + way.rise * 0.3, abs=0.01) and feed.core.mode == 'drive'
+    assert way.resistance == pytest.approx(0.25, abs=0.01)
+
+
+def test_a_faster_speed_is_given_more_by_the_rise_before_any_of_it_is_seen():
+    feed = rolling(resistance=0.25, speed=0.3, rise=0.1)
+    assert feed.core.drive == pytest.approx(0.25 + 0.1 * 0.3, abs=0.01)
+    fast = rolling(resistance=0.25, speed=0.9, rise=0.1)
+    assert fast.core.drive == pytest.approx(0.25 + 0.1 * 0.9, abs=0.01)
+    assert fast.core.ways[1].resistance == pytest.approx(0.25, abs=0.01)   # the ground is the same ground
 
 
 def test_a_car_held_back_is_given_more_for_as_long_as_it_is_slow():
     feed = rolling(resistance=0.25, speed=0.3)
+    held = feed.core.drive
     sent = [out.drive for out in feed.run(3.0, v=0.15, cmd=(0.3, 0.0))]     # a slope: half the speed, whatever it is given
-    assert sent[5] > 0.27                                           # the gap, at once
+    assert sent[5] > held + 0.01                                    # the gap, at once
     assert sent[-1] > sent[30] > sent[5]                            # and the resistance rising under it
     assert max(sent) <= feed.core.set.max_throttle + 1e-9
 
@@ -220,8 +245,9 @@ def test_too_fast_under_a_push_takes_the_throttle_off_and_the_resistance_back():
 
 def test_asked_to_go_slower_is_not_too_fast():
     feed = rolling(resistance=0.25, speed=0.8)
+    held = feed.core.drive
     out = feed.run(0.3, v=0.8, cmd=(0.2, 0.0))[-1]
-    assert out.drive == 0.0 and not feed.core.over and not feed.core.events
+    assert out.drive < held - 0.05 and not feed.core.over and not feed.core.events     # less, as the model has it: not cut
 
 
 def test_the_other_way_waits_for_the_car_to_crawl_and_for_a_pause_at_neutral():
@@ -274,8 +300,42 @@ def test_a_persons_driving_teaches_the_car_as_well():
     feed.run(4.0, v=0.5, w=0.5 * 0.5, hand=(0.5, 0.4))             # by hand: half left, 0.4 of throttle, a steady 0.5 m/s turning 0.5 1/m
     core = feed.core
     assert core.mode == 'stop' and core.drive == pytest.approx(0.4)
-    assert core.ways[1].resistance == pytest.approx(0.4, abs=0.03)  # a steady speed: the throttle sent is what holds it
+    assert core.ways[1].holds(0.5) == pytest.approx(0.4, abs=0.03)  # a steady speed: the throttle sent is what holds it
     assert core.turns[1].at(0.5) == pytest.approx(0.5, abs=0.05)    # and the turn at that steering is the one seen
+
+
+def drive_a_car(feed, seconds, throttle, response, ground, rise, noise=0.0, v=0.0):
+    """By hand, a car that does what the controller's own relation says, with these numbers: the throttle
+    as `throttle(t)` gives it, the speed read with `noise` [m/s] on it. -> the speed at the end."""
+    dice = random.Random(1)
+    for _ in range(round(seconds / H)):
+        push = feed.core.sent(feed.t - feed.core.set.delay)[1]
+        v = max(0.0, v + response * (push - ground - rise * v) * H) if push > 0.03 else 0.0
+        feed.step(v=v + dice.gauss(0.0, noise), hand=(0.0, throttle(feed.t)))
+    return v
+
+
+def test_the_response_is_learned_from_throttle_that_changes_the_speed():
+    for true in (10.0, 32.0):
+        feed = Feed()
+        drive_a_car(feed, 120.0, lambda t: 0.30 if int(t / 1.5) % 2 else 0.24, response=true, ground=0.2, rise=0.07)
+        assert feed.core.ways[1].response == pytest.approx(true, rel=0.2)
+
+
+def test_a_speed_that_is_only_held_says_nothing_of_the_response():
+    # the odometry's speed is never still (NOISE, as a speed: one pose to the next), and until 2026-12-05 the
+    # response walked off on that: 7.5 to 38 in eight minutes
+    feed = Feed()
+    drive_a_car(feed, 300.0, lambda t: 0.25, response=20.0, ground=0.2, rise=0.07, noise=NOISE * H / math.sqrt(2.0))
+    assert feed.core.ways[1].response == pytest.approx(Settings().response, rel=0.1)
+
+
+def test_the_rise_is_learned_from_holding_several_speeds():
+    feed = Feed()                                                   # each throttle its speed: 0.15 of throttle per m/s
+    drive_a_car(feed, 300.0, lambda t: 0.33 if int(t / 4.0) % 2 else 0.24, response=20.0, ground=0.2, rise=0.15)
+    way = feed.core.ways[1]
+    assert way.rise == pytest.approx(0.15, abs=0.03)
+    assert way.resistance == pytest.approx(0.2, abs=0.02)           # and the ground told apart from it
 
 
 def test_what_is_recorded_of_a_persons_throttle_is_what_the_pico_does_with_it():
@@ -326,13 +386,21 @@ def test_odometry_that_jumps_is_not_driven_on():
 
 def test_what_was_learned_of_the_car_is_kept_and_the_ground_is_not():
     core = Controller()
-    core.ways[1].response, core.ways[1].extra, core.ways[1].resistance = 9.0, 0.1, 0.4
+    core.ways[1].response, core.ways[1].extra, core.ways[1].resistance, core.ways[1].rise = 9.0, 0.1, 0.4, 0.11
     core.turns[-1].straight, core.turns[-1].gain, core.turns[-1].seen = 0.1, {1: 2.0, -1: 1.2}, {1: 3, -1: SEEN}
+    core.turns[-1].end = {1: 1.8, -1: 1.1}
     again = Controller()
     assert again.load(core.state())
     assert (again.ways[1].response, again.ways[1].extra, again.ways[1].resistance) == (9.0, 0.1, 0.0)
+    assert again.ways[1].rise == 0.11
     assert again.turns[-1].gain == {1: 2.0, -1: 1.2} and again.turns[-1].seen == {1: 3, -1: SEEN}
+    assert again.turns[-1].end == {1: 1.8, -1: 1.1} and again.turns[-1].most(-1) == 1.1
     assert again.state() == core.state()
+    before = core.state()                                           # a file from before the rise was in it: the guess
+    del before['throttle']['forward']['rise'], before['throttle']['reverse']['rise']
+    del before['steering']['reverse']['end_left'], before['steering']['reverse']['end_right']
+    assert again.load(before) and again.ways[1].rise == Settings().rise
+    assert again.turns[-1].seen == {1: 0, -1: 0}                    # and the ends, counted then and not kept: to be seen again
 
 
 def test_a_state_that_is_not_one_is_refused():
@@ -344,11 +412,12 @@ def test_a_state_that_is_not_one_is_refused():
     assert not core.load(bad) and core.ways[1].response == Settings().response
 
 
-def test_the_tightest_turns_are_the_ends_of_the_turn_lines():
+def test_the_tightest_turns_are_the_ends_of_the_turn_lines_until_the_ends_are_seen():
     core = Controller()
     core.turns[1].gain, core.turns[1].straight = {1: 2.0, -1: 1.0}, 0.0
     radii, measured = core.radii()
     assert radii['forward_left'] == pytest.approx(0.5) and radii['forward_right'] == pytest.approx(1.0)
     assert radii['reverse_left'] == pytest.approx(1 / 1.5) and not measured
-    core.turns[1].seen = {1: SEEN, -1: SEEN}
-    assert core.radii()[1]
+    core.turns[1].seen, core.turns[1].end = {1: SEEN, -1: SEEN}, {1: 1.6, -1: 0.9}
+    radii, measured = core.radii()
+    assert measured and radii['forward_left'] == pytest.approx(1 / 1.6) and radii['forward_right'] == pytest.approx(1 / 0.9)

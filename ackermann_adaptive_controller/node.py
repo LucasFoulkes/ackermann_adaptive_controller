@@ -62,7 +62,7 @@ WATCHDOG = 0.5              # [s] the Pico does its last command this long and t
 LATE = 0.25                 # [s] a pose older than this when it arrives is driven on, and not learned from
 FIELDS = ('t', 'cmd_v', 'cmd_k', 'v', 'k', 'steer', 'drive', 'way', 'mode', 'rolling', 'stalled', 'following', 'by_hand',
           'over', 'late', 'speed', 'resistance', 'start', 'response', 'extra', 'straight', 'left', 'right', 'trim',
-          'radius_left', 'radius_right')
+          'radius_left', 'radius_right', 'rise')
 
 
 def yaw_from_quat(q):
@@ -100,9 +100,11 @@ def row(core, cmd_v, cmd_w, out, by_hand):
                 steer=core.steer, drive=core.drive, way=float(way), mode=float(MODES.index(core.mode)),
                 rolling=float(core.latch.rolling), stalled=float(out.stalled), following=float(core.following),
                 by_hand=float(by_hand), over=float(core.over), late=float(core.late),
-                speed=core.latch.dir * core.speed, resistance=speed.resistance,
+                speed=core.latch.dir * core.speed,
+                # `resistance`: what holds the speed the car has (the page's "to roll"); `start`: what a start takes
+                resistance=speed.holds(core.speed if core.latch.rolling else 0.0) if speed.resistance else 0.0,
                 start=speed.resistance + speed.extra if speed.resistance else 0.0,
-                response=speed.response, extra=speed.extra,
+                response=speed.response, extra=speed.extra, rise=speed.rise,
                 straight=turn.straight, left=turn.gain[1], right=turn.gain[-1], trim=core.trim[way],
                 radius_left=1.0 / turn.most(1), radius_right=1.0 / turn.most(-1))
 

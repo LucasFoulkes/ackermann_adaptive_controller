@@ -23,19 +23,23 @@ The car is a few numbers, per direction of travel:
 
 | number | what it is |
 |---|---|
-| resistance | the throttle that holds the speed the car has, now: floor, grass, slope, battery, all in one |
+| resistance | the throttle that just keeps the car rolling, now: floor, grass, slope, battery, all in one |
+| rise | what each m/s takes on top of that [throttle per m/s]: each throttle has its speed |
 | response | how strongly the car answers the throttle [m/s² for all of it] |
 | extra | what a start takes over the resistance |
 | straight | the turn at steering zero [1/m] |
-| left, right | the turn for all the steering to each side [1/m] |
+| left, right | the turn for all the steering to each side [1/m], as a straight line through all of it |
+| end left, end right | the turn the car was seen to do with the steering at its end [1/m]: less than the line says, the steering flattens toward its ends |
 
-- **The command** is the model read backwards: throttle = resistance + what closes the gap to the asked speed
+- **The command** is the model read backwards: throttle = what holds the speed the car has (resistance +
+  rise × speed) + what closes the gap to the asked speed
   in `close_in` seconds; steering = what the turn line gives for the asked turn.
 - **The correction**: the resistance follows what the speed does (an observer: the integral of a PI loop, as a
   number that means something); a slow trim on the steering follows the turn the car does. Neither moves
   while its actuator is at its end.
-- **The learning**: response, extra and the turn line, from the same misses, each only where the driving says
-  something about it, each inside bounds (`LIMITS` in `controller.py`).
+- **The learning**: response, rise, extra and the turn line, from the same misses, each by how much the
+  driving says about it (the response where the throttle changes the speed, the rise where a speed is held),
+  each inside bounds (`LIMITS` in `controller.py`).
 - **A start** is its own rule: up to what a start takes, then in steps, each waited out; once the car moves,
   straight to the rolling value. A car that was held and comes free is not sent off; ground that takes more is
   learned from the car standing again; faster than asked under a push: throttle off.
@@ -44,6 +48,10 @@ The car is a few numbers, per direction of travel:
 
 Commands on `/hand/...` go on to the actuators untouched (this node is the one sender to them); for 0.5 s
 after the last of them the controller sends nothing of its own, and learns from the person's driving.
+
+`~/capability` says how tightly the car turns (four circles: forward and backing, left and right), at the
+start and again each time the car comes to rest: the ends it has seen, and the line's word for an end not yet
+driven. Whoever plans paths for the car listens to it (`nav2_capability_bridge`, lukuma's `drive_to`).
 
 What it learned of the car is kept in `~/.ros/drive_model.yaml` (saved each time the car comes to rest, and at shutdown). The resistance
 is not kept: it is the ground of the day, and the first start finds it.

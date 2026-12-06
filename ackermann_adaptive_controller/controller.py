@@ -7,14 +7,16 @@
 What the car does for what it is sent is one relation with a few numbers in it, each with a meaning,
 kept per direction of travel (a car backing up is a different car):
 
-    speed   dv/dt = response * (throttle(t - delay) - resistance)       while it rolls
+    speed   dv/dt = response * (throttle(t - delay) - resistance - rise * speed)       while it rolls
             standing, it starts at resistance + extra
     turn    curvature = straight + left * steering                      steering > 0 (the car's left)
                         straight + right * steering                     steering < 0
                                                                         steering(t - steer_delay)
 
-  resistance  the throttle that holds the speed the car has, now: the floor, grass, a slope, a battery
+  resistance  the throttle that just keeps the car rolling, now: the floor, grass, a slope, a battery
               running down, all in one number, because one number is all that can be told from the speed
+  rise        what each m/s takes on top of that [throttle per m/s]: a motor turning faster needs more to
+              push as hard, so each throttle has its speed (the car's own, not the ground's)
   response    how strongly the car answers the throttle [m/s^2 per unit]
   extra       what a start takes over the resistance: the car's own (its gears, its tyres), not the ground's
   straight    the turn at steering zero [1/m]: a middle that is not quite straight
@@ -22,13 +24,14 @@ kept per direction of travel (a car backing up is a different car):
 
 Three things are done with it, on every pose of the odometry:
 
-  the command   read backwards: the throttle is the resistance plus what closes the gap to the asked speed
-                in `close_in` seconds; the steering is what the turn line gives for the asked turn
+  the command   read backwards: the throttle is what holds the speed the car has (resistance + rise *
+                speed) plus what closes the gap to the asked speed in `close_in` seconds; the steering is
+                what the turn line gives for the asked turn
   correction    what is still wrong is followed: the resistance by an observer (it is the integral of a
                 PI loop, kept as a number that means something), the steering by a slow trim on the turn
                 the car did against the one asked; neither moves while its actuator is at its end
-  learning      response, extra and the turn line from the same misses, each only where the driving says
-                something about it, each kept inside bounds (LIMITS)
+  learning      response, rise, extra and the turn line from the same misses, each by how much the
+                driving says about it, each kept inside bounds (LIMITS)
 
 and three rules that no one relation covers:
 
@@ -57,7 +60,8 @@ from dataclasses import dataclass
 from .motion import TwistEstimator
 
 MODES = ('stop', 'start', 'drive', 'coast')
-LIMITS = dict(response=(3.0, 40.0), resistance=(0.02, 0.9), extra=(0.0, 0.3), straight=(-0.5, 0.5), gain=(0.3, 4.0))
+LIMITS = dict(response=(3.0, 40.0), resistance=(0.02, 0.9), rise=(0.0, 0.3), extra=(0.0, 0.3), straight=(-0.5, 0.5),
+              gain=(0.3, 4.0))
 MIN_PUSH = 0.03             # throttle under this does not push
 MIN_SPEED = 0.03            # [m/s] a request under this is a request to stand
 GAP = 0.5                   # [s] between two poses; over it the car is taken to stand and all starts again
@@ -73,8 +77,11 @@ REST_FOR = 0.3              # [s]
 CRAWL = 0.15                # [m/s] slower than this, throttle the other way is not braking a moving car
 
 # the speed side
-TELL = 0.5                  # [m/s^2] a sample teaches the response where the speed is expected to change this fast
-B_RATE, B_STEP = 0.1, 0.08  # how far one sample moves the response toward what it saw; and at most, of itself
+NOISE = 0.7                 # [m/s^2] what the speed's change from one pose to the next is off by, whatever the
+                            # car does (the misses of a fit of the car to two drives, 2026-12-04 and -05)
+B_RATE = 0.003              # how far one sample of a clear push moves the response toward what it saw
+RISE_RATE = 0.3             # [1/(m/s)^2] of what a sample says the speed takes more, the share that is the
+                            # rise's, by the speed squared: little of it at a crawl, a tenth at 0.6 m/s
 KEEPING = 0.7               # of the asked speed: the car keeps up, and its resistance then is worth remembering
 SETTLED = 0.5               # [s] rolling for this long before that
 
@@ -99,7 +106,7 @@ STEER_SETTLE = 0.5          # [s] after a start or a change of direction before 
 STEER_HELD, STEER_STILL = 0.3, 0.08     # [s], [steering]: held this still for this long: a sample of the line
 STEER_RATE = 0.05           # how far one sample moves the line toward what it saw
 STRAIGHT_SHARE = 0.3        # the steering at which a miss is half the middle's and half the side's
-HARD, SEEN = 0.8, 15        # steered this far: the end of that side; this many samples there: measured
+HARD, SEEN = 0.9, 15        # steered this far: the end of that side; this many samples there: measured
 TRIM_RATE, TRIM_MOST = 1.0, 0.25    # [1/s] the trim closes a miss in the turn in about a second; and at most
 
 
@@ -116,7 +123,9 @@ class Settings:
     throttle_rate: float = 2.0      # [1/s] upward; off is at once. The Pico's own ramp (the driver's
                                     # throttle_ramp): the two are to be the same. 0: none
     neutral: float = 0.3            # [s] at rest before the other direction
-    response: float = 7.5           # [m/s^2 per unit throttle] guess (2026-11-22: 7.6 forward, 5.8 back)
+    response: float = 20.0          # [m/s^2 per unit throttle] guess (2026-12-05, from the speed after 26 steps
+                                    # of the throttle in a drive: 20 forward, 18 back)
+    rise: float = 0.07              # [throttle per m/s] guess (the same drive, speeds held: 0.07 forward, 0.09 back)
     extra: float = 0.05             # [throttle] guess
     curvature: float = 1.5          # [1/m] guess at full steering, either side
 
@@ -204,9 +213,13 @@ class Way:
     has not rolled this way since the controller started (the ground is today's, so it is not saved)."""
 
     def __init__(self, settings):
-        self.response, self.extra = settings.response, settings.extra
+        self.response, self.rise, self.extra = settings.response, settings.rise, settings.extra
         self.resistance = 0.0
         self.kept = 0.0             # the resistance when the car last kept up with what was asked
+
+    def holds(self, speed):
+        """The throttle that holds this speed."""
+        return self.resistance + self.rise * speed
 
 
 class Turn:
@@ -217,6 +230,7 @@ class Turn:
         self.straight = 0.0
         self.gain = {1: curvature, -1: curvature}
         self.seen = {1: 0, -1: 0}   # samples steered HARD to each side
+        self.end = {1: 0.0, -1: 0.0}    # [1/m] the turn they showed: the mean of the last SEEN of them
 
     def at(self, steer):
         return self.straight + self.gain[1 if steer >= 0.0 else -1] * steer
@@ -227,7 +241,12 @@ class Turn:
         return clamp(k / self.gain[1 if k >= 0.0 else -1], -1.0, 1.0)
 
     def most(self, side):
-        """The sharpest the car turns to that side [1/m]."""
+        """The sharpest the car turns to that side [1/m]: what it was seen to do with the steering at its
+        end, once that has been seen often enough; until then what the line says. (The line runs straight
+        through all the steering and the car's turn flattens toward the end: 2026-12-05, two drives, the
+        line said 1.5 to 1.8 1/m where the car did 1.4 to 1.7. Whoever plans a path needs what it does.)"""
+        if self.seen[side] >= SEEN and self.end[side] > 1e-3:
+            return self.end[side]
         return max(side * self.at(float(side)), 1e-3)
 
     def learn(self, steer, curvature):
@@ -240,6 +259,7 @@ class Turn:
         self.gain[side] = clamp(self.gain[side] + STEER_RATE * miss * steer / size, *LIMITS['gain'])
         if abs(steer) >= HARD:
             self.seen[side] = min(self.seen[side] + 1, SEEN)
+            self.end[side] += (side * curvature - self.end[side]) / self.seen[side]
 
 
 class Controller:
@@ -363,19 +383,33 @@ class Controller:
         if not way.resistance:                  # the first roll this way (driven by hand): from what is pushing now
             way.resistance, self.speed = self._first(way, push), max(speed, 0.0)
             return
-        net = push - way.resistance
-        miss = speed - (self.speed + way.response * net * self.h)
+        was = self.speed
+        expected = way.response * (push - way.holds(was))       # [m/s^2] what that push was to do to the speed
+        miss = speed - (was + expected * self.h)
         wo = self.set.observer
         self.speed = max(0.0, speed - (1.0 - min(1.0, 2.0 * wo * self.h)) * miss)
         if not learn:
             return
-        way.resistance = clamp(way.resistance - wo * wo * self.h * miss / way.response, *LIMITS['resistance'])
-        # The response from the same miss, where there was push in play to explain it: speeding up or
-        # slowing down. At a steady speed the miss is noise and the resistance's own corrections, and a
-        # response learned from those crept to its floor.
-        if abs(way.response * net) >= TELL:
-            step = clamp(B_RATE * miss / (net * self.h), -B_STEP * way.response, B_STEP * way.response)
-            way.response = clamp(way.response + step, *LIMITS['response'])
+        # The same miss teaches two more numbers, by what the push was doing. `pushed`: how much of the
+        # sample is a push that was to change the speed -- much more than NOISE, all of it; within the
+        # noise, little; holding the speed, none.
+        pushed = expected * expected / (expected * expected + NOISE * NOISE)
+        # Holding a speed, the throttle it took `more` of than the model had is the ground's (the
+        # resistance) and, a share growing with the speed, the rise's. Driving at one speed cannot tell
+        # the two apart; driving at several does, and that sorts them.
+        more = -wo * wo * self.h * miss / way.response
+        if was > 0.0:
+            share = min(1.0, RISE_RATE * was * was) * (1.0 - pushed)
+            rise = clamp(way.rise + share * more / was, *LIMITS['rise'])
+            more -= (rise - way.rise) * was
+            way.rise = rise
+        way.resistance = clamp(way.resistance + more, *LIMITS['resistance'])
+        # Changing the speed, the miss is the response's: toward what the sample saw of it. (Until
+        # 2026-12-05 every sample over a threshold counted in full, however small its push: a hundred
+        # such in eight minutes, each moving the response as far as it was let, walked it from 7.5 to 21
+        # and 26, and to 38 on the way.)
+        if expected:
+            way.response = clamp(way.response * (1.0 + B_RATE * pushed * miss / (expected * self.h)), *LIMITS['response'])
         if (self.asked and not self.over and t - self.latch.since >= SETTLED
                 and KEEPING * self.asked <= speed <= self.asked + OVER / 3.0):
             way.kept = way.resistance
@@ -424,7 +458,7 @@ class Controller:
             if self.broke is None:
                 self.broke = want * self.sent(t - self.set.delay - self.h)[1]
             way.resistance = way.resistance or self._first(way, self.broke)
-            return min(most, way.resistance)
+            return min(most, way.holds(self.asked))
         self.broke = None
         u = self._rise(t, way)
         if u < most:
@@ -485,7 +519,7 @@ class Controller:
         return self.held[0]
 
     def _roll(self, t, way):
-        """Rolling the way asked: the resistance, and what closes the gap to the asked speed."""
+        """Rolling the way asked: what holds the speed it has, and what closes the gap to the asked speed."""
         d = self.latch.dir
         if self.mode == 'start':                # it just broke free
             broke = self.broke if (self.broke or 0.0) >= MIN_PUSH else d * self.sent(t - self.set.delay - self.h)[1]
@@ -499,8 +533,11 @@ class Controller:
             way.extra = clamp(way.extra + clamp(EXTRA_RATE * (seen - way.extra), -EXTRA_STEP, EXTRA_STEP), *LIMITS['extra'])
             self.launch = None
         gap = self.asked - self.speed
-        u = way.resistance + gap / (way.response * self.set.close_in)
-        if -gap > max(OVER, OVER_SHARE * self.asked) and (u > (way.kept or MIN_PUSH) or self.over):
+        u = way.holds(self.speed) + gap / (way.response * self.set.close_in)
+        held = way.kept + way.rise * self.speed if way.kept else MIN_PUSH
+        over = min(self.speed, d * self.v) - self.asked         # seen to be, not only reckoned to be: the
+        if over > max(OVER, OVER_SHARE * self.asked) and (u > held or self.over):   # observer's speed runs
+            # ahead of a car that does not answer its throttle (held by something, on ground that takes more)
             # Too fast, and the model would still give it more than held its speed when it last kept up:
             # it takes the ground for harder than it is (a car that was held and came free, a start taken
             # for harder ground). Off until it is back; the resistance back to that. (Asked to go slower,
@@ -589,11 +626,13 @@ class Controller:
         """What is worth keeping across a restart: the car's own numbers. Not the resistance: that is
         the ground of the day, and the first start finds it."""
         return dict(version=2,
-                    throttle={name: dict(response=self.ways[d].response, extra=self.ways[d].extra)
+                    throttle={name: dict(response=self.ways[d].response, rise=self.ways[d].rise,
+                                         extra=self.ways[d].extra)
                               for d, name in ((1, 'forward'), (-1, 'reverse'))},
                     steering={name: dict(straight=self.turns[d].straight, left=self.turns[d].gain[1],
                                          right=self.turns[d].gain[-1], seen_left=self.turns[d].seen[1],
-                                         seen_right=self.turns[d].seen[-1])
+                                         seen_right=self.turns[d].seen[-1], end_left=self.turns[d].end[1],
+                                         end_right=self.turns[d].end[-1])
                               for d, name in ((1, 'forward'), (-1, 'reverse'))})
 
     def load(self, state):
@@ -608,15 +647,19 @@ class Controller:
                 throttle, steering = state['throttle'][name], state['steering'][name]
                 read[d] = (float(throttle['response']), float(throttle['extra']), float(steering['straight']),
                            float(steering['left']), float(steering['right']),
-                           int(steering['seen_left']), int(steering['seen_right']))
-        except (KeyError, TypeError, ValueError):
+                           int(steering['seen_left']), int(steering['seen_right']),
+                           float(throttle.get('rise', self.set.rise)),      # not in a file from before 2026-12-05,
+                           float(steering.get('end_left', 0.0)), float(steering.get('end_right', 0.0)))     # nor these
+        except (KeyError, TypeError, ValueError, AttributeError):
             return False
         if not all(inside(r[0], 'response') and inside(r[1], 'extra') and inside(r[2], 'straight')
-                   and inside(r[3], 'gain') and inside(r[4], 'gain') and min(r[5:]) >= 0 for r in read.values()):
+                   and inside(r[3], 'gain') and inside(r[4], 'gain') and min(r[5:7]) >= 0 and inside(r[7], 'rise')
+                   and all(math.isfinite(end) and end >= 0.0 for end in r[8:]) for r in read.values()):
             return False
-        for d, (response, extra, straight, left, right, seen_left, seen_right) in read.items():
-            self.ways[d].response, self.ways[d].extra = response, extra
+        for d, (response, extra, straight, left, right, seen_left, seen_right, rise, end_left, end_right) in read.items():
+            self.ways[d].response, self.ways[d].extra, self.ways[d].rise = response, extra, rise
             turn = self.turns[d]
-            turn.straight, turn.gain = straight, {1: left, -1: right}
-            turn.seen = {1: min(seen_left, SEEN), -1: min(seen_right, SEEN)}
+            turn.straight, turn.gain, turn.end = straight, {1: left, -1: right}, {1: end_left, -1: end_right}
+            # an end counted and not kept (a file from before the ends were) is to be seen again
+            turn.seen = {side: min(seen, SEEN) if turn.end[side] else 0 for side, seen in ((1, seen_left), (-1, seen_right))}
         return True
